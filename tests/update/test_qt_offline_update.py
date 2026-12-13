@@ -20,6 +20,7 @@ from core.update.qt_installer import install_qt_update, remove_qt_update_record
 from core.update.trusted_key import TrustedUpdateKeyError, read_trusted_hmac_key
 from deploy.packaging.offline_package import build_offline_package
 from scripts import update_package
+from tests.update.protected_fixture import write_test_key
 
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Synthetic fixtures use POSIX file modes")
@@ -29,9 +30,7 @@ _DEVICE = "synthetic-device-binding"
 
 
 def _key_file(path: Path, content: bytes | None = None) -> Path:
-    path.write_bytes(b"hex:" + _KEY.hex().encode() if content is None else content)
-    path.chmod(0o600)
-    return path
+    return write_test_key(path, b"hex:" + _KEY.hex().encode() if content is None else content)
 
 
 def _tar(path: Path, files: dict[str, bytes], *, dot: bool = False) -> bytes:

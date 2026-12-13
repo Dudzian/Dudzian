@@ -5,7 +5,7 @@ from unittest.mock import Mock
 from nacl.signing import SigningKey
 import pytest
 
-from bot_core.security import fingerprint, ui_bridge
+from bot_core.security import fingerprint, license_keyring, ui_bridge
 from bot_core.security.license_service import LicenseStateTamperedError
 from tests.test_security_3280_iteration4_history import service_for
 from tests.test_security_license import _sample_payload, _write_license_bundle
@@ -36,7 +36,7 @@ def test_parser_error_refuses_available_credential(tmp_path, monkeypatch, malfor
     lookup = Mock(return_value=record)
     disk = Mock(side_effect=AssertionError("invalid keyring record reached fallback"))
     writer = Mock(side_effect=AssertionError("diagnostic attempted to write a secret"))
-    monkeypatch.setattr(fingerprint, "read_existing_password", lookup)
+    monkeypatch.setattr(license_keyring, "read_existing_password", lookup)
     monkeypatch.setattr(fingerprint, "_decrypt_license_secret", disk)
     monkeypatch.setattr(fingerprint, "_write_encrypted_secret", writer)
     monkeypatch.setattr(ui_bridge, "LicenseService", lambda: service)

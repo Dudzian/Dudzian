@@ -165,7 +165,10 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
-          test "$(git show -s --format=%P HEAD)" = "$BASE"
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          test "$(git show -s --format=%P HEAD)" = "$R3"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
@@ -434,12 +437,70 @@ jobs:
               "Niestabilny test na Windows (self-hosted runner); pomijany na win32, wykonywany na "
               "pozostałych platformach.": "WINDOWS_UNSTABLE",
               "Sink alertów telemetrii UI niedostępny": "UI_SINK_UNAVAILABLE",
+              "FIFO creation is unavailable": "NO_FIFO",
           }
+          for module, code in (("fcntl", "NO_FCNTL"), ("jeepney", "NO_JEEPNEY"),
+                               ("secretstorage", "NO_SECRETSTORAGE")):
+              for suffix in ("", ".bus", ".bus_messages", ".wrappers", ".low_level",
+                             ".collection", ".item", ".exceptions"):
+                  reasons[f"could not import '{module}{suffix}': No module named '{module}'"] = code
+
+          # Only fixed codes leave the child. Never serialize exception text or frame data.
+          errors = {"AssertionError", "TrustedUpdateKeyError", "PublicationError",
+                    "LicenseStateTamperedError", "LicenseRollbackDetectedError",
+                    "FingerprintError", "PermissionError", "FileNotFoundError",
+                    "TimeoutError", "Empty", "KeyError", "ValueError", "OSError"}
+          stages = {function: code for code, function in (
+              ("FIXTURE_DACL", "_restrict_to_process_user"),
+              ("NTFS_ACL", "_qualify_acl"),
+              ("NTFS_VOLUME", "_qualify_volume"),
+              ("NTFS_OBJECT", "_qualify"),
+              ("NTFS_PARENT", "pinned_directory"),
+              ("KEY_HANDLE", "_windows_key_descriptor"),
+              ("KEY_READ", "read_trusted_hmac_key"),
+              ("QT_INSTALL", "install_qt_update"),
+              ("QT_SIGNATURE", "_authenticate"),
+              ("QT_ARTIFACT", "_snapshot_artifact"),
+              ("QT_REFERENCE", "_base_identity"),
+              ("QT_BASE", "_find_base"),
+              ("QT_PREPARE", "_prepare_install"),
+              ("QT_PUBLISH", "_publish_patch"),
+              ("HISTORY_LOCK", "_history_lock"),
+              ("STATUS_WRITE", "_write_status_snapshot"),
+              ("BINDING_READ", "_read_binding_secret"),
+              ("DECRYPT", "_decrypt_license_secret"),
+              ("VERIFY_HISTORY", "_verify_history_signature"),
+              ("KEYRING", "read_existing_password"),
+              ("SPAWN", "run_history_process"),
+              ("QUEUE_OR_LOOKUP", "get"),
+              ("STATUS_READ", "_read_verified_history"),
+              ("CLOCK", "_store_effective_date"),
+          )}
+
+          def diagnostic(exc):
+              name = type(exc).__name__
+              stage = "TEST"
+              for _ in range(5):
+                  if exc is None:
+                      break
+                  frame = exc.__traceback__
+                  while frame:
+                      stage = stages.get(frame.tb_frame.f_code.co_name, stage)
+                      frame = frame.tb_next
+                  exc = exc.__cause__ or exc.__context__
+              return [name if name in errors else "OTHER", stage]
 
           class Watch:
               def __init__(self):
-                  self.skips = {}
+                  self.skips, self.failures = {}, {}
                   self.items, self.phases, self.omitted = [], defaultdict(list), []
+
+              @pytest.hookimpl(wrapper=True)
+              def pytest_runtest_makereport(self, item, call):
+                  report = yield
+                  if report.failed and call.excinfo is not None:
+                      self.failures[digest(item.nodeid) + ":" + report.when] = diagnostic(call.excinfo.value)
+                  return report
 
               def pytest_collectreport(self, report):
                   if not report.passed:
@@ -490,6 +551,7 @@ jobs:
               (tmp / stage).write_text(json.dumps([watch.items, watch.phases, watch.omitted]))
               if stage == "run":
                   (tmp / "skips").write_text(json.dumps(watch.skips))
+                  (tmp / "failures").write_text(json.dumps(watch.failures))
               return int(code)
 
           def compare(tmp, paths, output, scope):
@@ -505,6 +567,14 @@ jobs:
               require(isinstance(skips, dict) and set(skips.values()) <= {*reasons.values(), "REVIEW_REQUIRED"})
               require(skips.keys() == {k + ":" + p for k, phases in events.items()
                                         for p, status in phases if status == "skipped"})
+              failures = load(tmp / "failures")
+              require(isinstance(failures, dict))
+              failed = {k + ":" + p for k, phases in events.items()
+                        for p, status in phases if status == "failed"}
+              require(failures.keys() <= failed)
+              require(all(isinstance(pair, list) and len(pair) == 2 and
+                          pair[0] in errors | {"OTHER"} and pair[1] in {*stages.values(), "TEST"}
+                          for pair in failures.values()))
               names = {digest(n): n for n in items}
               counts = Counter()
               if missing or omitted or Counter(selected) != Counter(items):
@@ -563,7 +633,7 @@ jobs:
               ET.ElementTree(suite).write(output / (scope + ".xml"), encoding="utf-8")
               windows = sys.platform == "win32"
               info = dict(phases=events, empty_modules=absent, extra_modules=extra, modules=modules,
-                          expected_modules=sorted(expected_modules), skips=skips,
+                          expected_modules=sorted(expected_modules), skips=skips, failures=failures,
                           qualification="REVIEW_REQUIRED" if windows else "CHECK_LINUX_GATES",
                           collection_exceptions=missing + omitted)
               (output / (scope + ".json")).write_text(json.dumps(info, sort_keys=True))
@@ -679,7 +749,10 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
-          test "$(git show -s --format=%P HEAD)" = "$BASE"
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          test "$(git show -s --format=%P HEAD)" = "$R3"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
@@ -695,8 +768,8 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/quality/check_security_3280_changed_types.py 1bf0da2bf74c0b8fbde7e5af2c751667ae924683 | tee "$RUNNER_TEMP/types.txt"
-          grep -Fx 'Changed Python modules remaining in HEAD: 159' "$RUNNER_TEMP/types.txt"
-          for n in 440 158 1; do
+          grep -Fx 'Changed Python modules remaining in HEAD: 165' "$RUNNER_TEMP/types.txt"
+          for n in 440 164 1; do
             test "$(grep -Ec "^Success: no issues found in $n source files?$" "$RUNNER_TEMP/types.txt")" -eq 2
           done
 
@@ -720,7 +793,10 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
-          test "$(git show -s --format=%P HEAD)" = "$BASE"
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          test "$(git show -s --format=%P HEAD)" = "$R3"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -773,7 +849,10 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
           test "$(git rev-parse HEAD)" = "$SOURCE"
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
-          test "$(git show -s --format=%P HEAD)" = "$BASE"
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          test "$(git show -s --format=%P HEAD)" = "$R3"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:

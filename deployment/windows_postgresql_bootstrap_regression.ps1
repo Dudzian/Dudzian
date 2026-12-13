@@ -94,7 +94,6 @@ try {
         }
     }
     if ($result.result -eq 'PASS' -and $info.LastTaskResult -eq 0) {
-        Write-Output 'NATIVE_POSTGRESQL_BOOTSTRAP = PASS'
         $exitCode = 0
     } else {
         Write-Output 'NATIVE_POSTGRESQL_BOOTSTRAP = FAIL'
@@ -104,7 +103,17 @@ try {
 } finally {
     if ($registered) {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        try {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+            $remaining = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop |
+                Where-Object { $_.TaskName -eq $taskName })
+            if ($remaining.Count -ne 0) { throw 'Task still registered' }
+            Write-Output 'NATIVE_POSTGRESQL_TASK_REMOVED = TRUE'
+        } catch {
+            Write-Output 'NATIVE_POSTGRESQL_TASK_REMOVED = UNCONFIRMED'
+            $exitCode = 1
+        }
     }
 }
+if ($exitCode -eq 0) { Write-Output 'NATIVE_POSTGRESQL_BOOTSTRAP = PASS' }
 exit $exitCode

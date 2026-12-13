@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from bot_core.security.signing import build_hmac_signature
+from core.update import publication
 from core.update.desktop_signature import desktop_update_payload
 from scripts import build_desktop_installer, desktop_updater, sign_desktop_update
 from scripts.deploy import offline_packager
@@ -343,6 +344,20 @@ def test_desktop_overlay_keeps_user_files_and_previous_backup(tmp_path: Path) ->
     assert not list(tmp_path.glob(".desktop-update-*"))
 
 
+def _inject_workspace_rename(monkeypatch, rename):
+    # Only paths derived from this publication workspace receive the fault.
+    class WorkspacePath(type(Path())):
+        pass
+
+    WorkspacePath.rename = rename
+    staged = publication.StagedDirectory
+
+    def stage(target, workspace):
+        return staged(target, WorkspacePath(workspace))
+
+    monkeypatch.setattr(publication, "StagedDirectory", stage)
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("phase", ["extract", "publish", "after-publish"])
 def test_desktop_recovers_from_handled_failure(
@@ -371,7 +386,7 @@ def test_desktop_recovers_from_handled_failure(
     if phase == "extract":
         monkeypatch.setattr(desktop_updater, "_extract", fail_extract)
     else:
-        monkeypatch.setattr(Path, "rename", fail_rename)
+        _inject_workspace_rename(monkeypatch, fail_rename)
 
     with pytest.raises(OSError, match="synthetic"):
         desktop_updater.run(_args(archive, manifest, signature, target))
@@ -397,7 +412,7 @@ def test_desktop_preserves_data_when_rollback_fails(
             raise PermissionError("synthetic denial")
         return rename(source, destination)
 
-    monkeypatch.setattr(Path, "rename", fail)
+    _inject_workspace_rename(monkeypatch, fail)
     with pytest.raises(SystemExit, match="zachowano kopię"):
         desktop_updater.run(_args(archive, manifest, signature, target))
     previous = next(tmp_path.glob(".desktop-update-*/previous"))

@@ -27,7 +27,6 @@ from bot_core.security.fingerprint_crypto import (
     derive_encryption_key as crypto_derive_encryption_key,
     encrypt_license_secret as crypto_encrypt_license_secret,
 )
-from bot_core.security.license_keyring import read_existing_password
 from bot_core.security.rotation import RotationRegistry, RotationStatus
 from bot_core.security.signing import build_hmac_signature, canonical_json_bytes
 
@@ -1163,16 +1162,6 @@ def _load_secret_from_keyring() -> bytes | None:
         LOGGER.warning("Nie udało się pobrać sekretu licencji z keychaina: %s", exc)
         return None
 
-    return None if record is None else _decode_keyring_record(record)
-
-
-def _read_existing_keyring_secret() -> bytes | None:
-    try:
-        record: object = read_existing_password(
-            LICENSE_SECRET_KEYRING_SERVICE, LICENSE_SECRET_KEYRING_ENTRY
-        )
-    except UnicodeError as exc:
-        raise FingerprintError("Rekord keychaina ma niepoprawne kodowanie.") from exc
     return None if record is None else _decode_keyring_record(record)
 
 

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
 
 from scripts import update_package
+from tests.update.protected_fixture import write_test_key
 
 
 def _write_file(path: Path, content: str) -> Path:
@@ -14,15 +14,13 @@ def _write_file(path: Path, content: str) -> Path:
     return path
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Synthetic trusted key fixture uses POSIX permissions")
 def test_build_and_verify_package(tmp_path: Path) -> None:
     payload_path = _write_file(tmp_path / "payload.tar", "payload-data")
     diff_path = _write_file(tmp_path / "payload.diff", "diff-data")
     integrity_path = _write_file(tmp_path / "integrity.json", json.dumps({"files": []}))
 
     output_dir = tmp_path / "package"
-    key_file = _write_file(tmp_path / "key", "utf8:synthetic-producer-key")
-    key_file.chmod(0o600)
+    key_file = write_test_key(tmp_path / "key", b"utf8:synthetic-producer-key")
 
     exit_code = update_package.main(
         [

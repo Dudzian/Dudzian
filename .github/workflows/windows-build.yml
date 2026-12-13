@@ -37,13 +37,32 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path build/reports | Out-Null
           python scripts/ci/bootstrap_locked_pip.py deploy/packaging/requirements-desktop.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ci/validate_locked_resolution.py deploy/packaging/requirements-desktop.lock --target ".[desktop]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --no-deps -r deploy/packaging/requirements-desktop.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --no-deps -r deploy/packaging/requirements-windows-runtime.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --no-build-isolation --no-deps -e .[dev,desktop]
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install --no-deps -r deploy/packaging/requirements-windows-build-tools.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I scripts/ci/audit_windows_install.py build build/reports/installation.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip check
-          python -m pip freeze | Out-File -FilePath build/reports/pip-freeze.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip list --format=freeze | Out-File -FilePath build/reports/pip-freeze.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preserve installed distribution audit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-build-installation
+          path: build/reports/installation.json
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Verify PyInstaller collectors
         shell: pwsh

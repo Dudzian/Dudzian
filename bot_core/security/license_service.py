@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterator, Mapping, MutableMapping, Protocol
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
-from bot_core.security import fingerprint
+from bot_core.security import fingerprint, license_keyring
 from bot_core.security.capabilities import LicenseCapabilities, build_capabilities_from_payload
 from bot_core.security.clock import ClockService, LicenseClockStateError
 from bot_core.security.hwid import HwIdProvider, HwIdProviderError
@@ -736,9 +736,14 @@ class LicenseService:
 
     def _read_binding_secret(self) -> bytes:
         """Read the existing verifier key using the usual keyring precedence."""
-        keyring_secret: bytes | None = fingerprint._read_existing_keyring_secret()
-        if keyring_secret is not None:
-            return keyring_secret
+        try:
+            record = license_keyring.read_existing_password(
+                fingerprint.LICENSE_SECRET_KEYRING_SERVICE, fingerprint.LICENSE_SECRET_KEYRING_ENTRY
+            )
+        except UnicodeError as exc:
+            raise FingerprintError("Rekord keychaina ma niepoprawne kodowanie.") from exc
+        if record is not None:
+            return fingerprint._decode_keyring_record(record)
 
         path: Path = fingerprint._license_secret_path(self._binding_secret_path)
         try:

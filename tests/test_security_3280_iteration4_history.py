@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from nacl.signing import SigningKey
 
-from bot_core.security import fingerprint, ui_bridge
+from bot_core.security import fingerprint, license_keyring, ui_bridge
 from bot_core.security.license_service import (
     LicenseRollbackDetectedError,
     LicenseService,
@@ -35,6 +35,7 @@ def isolate_signing_store():
     fingerprint.get_local_fingerprint = lambda: "isolated-test-host"
     fingerprint._load_secret_from_keyring = lambda: None
     fingerprint._store_secret_in_keyring = lambda _: False
+    license_keyring.read_existing_password = lambda *_: None
 
 
 def interrupted_after_commit(root, verify_key):
@@ -45,9 +46,7 @@ def interrupted_after_commit(root, verify_key):
 
 
 def test_signed_status_survives_process_exit_before_views_are_written(tmp_path, monkeypatch):
-    monkeypatch.setattr(fingerprint, "get_local_fingerprint", lambda: "isolated-test-host")
-    monkeypatch.setattr(fingerprint, "_load_secret_from_keyring", lambda: None)
-    monkeypatch.setattr(fingerprint, "_store_secret_in_keyring", lambda _: False)
+    isolate(monkeypatch)
     key = SigningKey.generate()
     verify_key = key.verify_key.encode().hex()
     bundle = tmp_path / "test.lic"
@@ -72,9 +71,7 @@ def test_signed_status_survives_process_exit_before_views_are_written(tmp_path, 
 
 
 def test_qt_summary_keeps_signed_status_and_auxiliary_views_unmodified(tmp_path, monkeypatch):
-    monkeypatch.setattr(fingerprint, "get_local_fingerprint", lambda: "isolated-test-host")
-    monkeypatch.setattr(fingerprint, "_load_secret_from_keyring", lambda: None)
-    monkeypatch.setattr(fingerprint, "_store_secret_in_keyring", lambda _: False)
+    isolate(monkeypatch)
     key = SigningKey.generate()
     verify_key = key.verify_key.encode().hex()
     bundle = tmp_path / "test.lic"
@@ -91,9 +88,7 @@ def test_qt_summary_keeps_signed_status_and_auxiliary_views_unmodified(tmp_path,
 
 
 def test_status_remains_authoritative_on_auxiliary_io_errors(tmp_path, monkeypatch):
-    monkeypatch.setattr(fingerprint, "get_local_fingerprint", lambda: "isolated-test-host")
-    monkeypatch.setattr(fingerprint, "_load_secret_from_keyring", lambda: None)
-    monkeypatch.setattr(fingerprint, "_store_secret_in_keyring", lambda _: False)
+    isolate(monkeypatch)
     key = SigningKey.generate()
     verify_key = key.verify_key.encode().hex()
     bundle = tmp_path / "test.lic"
@@ -123,6 +118,7 @@ def isolate(monkeypatch):
     monkeypatch.setattr(fingerprint, "get_local_fingerprint", lambda: "isolated-test-host")
     monkeypatch.setattr(fingerprint, "_load_secret_from_keyring", lambda: None)
     monkeypatch.setattr(fingerprint, "_store_secret_in_keyring", lambda _: False)
+    monkeypatch.setattr(license_keyring, "read_existing_password", lambda *_: None)
 
 
 def test_distinct_valid_identities_keep_independent_committed_dates(tmp_path, monkeypatch):
@@ -597,7 +593,7 @@ def test_license_diagnostics_do_not_modify_secret_stores(
         except OSError:
             return None
 
-    monkeypatch.setattr(fingerprint, "read_existing_password", read_existing_record)
+    monkeypatch.setattr(license_keyring, "read_existing_password", read_existing_record)
     disk_writer = Mock(wraps=fingerprint._write_encrypted_secret)
     random_bytes = Mock(wraps=fingerprint.os.urandom)
     monkeypatch.setattr(fingerprint, "_write_encrypted_secret", disk_writer)
