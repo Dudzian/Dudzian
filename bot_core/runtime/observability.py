@@ -11,8 +11,8 @@ from datetime import timedelta
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from typing import Any, Mapping, MutableMapping, Protocol
+from types import EllipsisType, ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, Mapping, MutableMapping, Protocol
 
 from bot_core.alerts import (
     AlertThrottle,
@@ -40,20 +40,27 @@ from bot_core.config.models import (
 )
 from bot_core.runtime.paths import RuntimePaths
 
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuard
+
 try:  # pragma: no cover - security może być opcjonalne w runtime light
-    from bot_core.security import SecretManager, SecretStorageError
+    from bot_core.security import SecretManager, SecretStorageError as _SecretStorageError
 except Exception:  # pragma: no cover
     SecretManager = Any  # type: ignore[assignment]
 
-    class SecretStorageError(Exception):  # type: ignore[override]
+    class _UnavailableSecretStorageError(Exception):
         """Fallback wyjątku sekretów gdy pakiet security jest niedostępny."""
+
+    SecretStorageError: type[Exception] = _UnavailableSecretStorageError
+else:
+    SecretStorageError = _SecretStorageError
 
 
 try:  # pragma: no cover - guard capability opcjonalny
     from bot_core.security.guards import get_capability_guard
 except Exception:  # pragma: no cover
 
-    def get_capability_guard() -> Any | None:
+    def get_capability_guard() -> CapabilityGuard | None:
         return None
 
 
@@ -86,7 +93,8 @@ class RouterAlertSink(AlertSink):
         self._router.dispatch(message)
 
     def health_snapshot(self) -> Mapping[str, Mapping[str, object]]:
-        return self._router.health_snapshot()
+        snapshot: Mapping[str, Mapping[str, object]] = self._router.health_snapshot()
+        return snapshot
 
     @property
     def router(self) -> DefaultAlertRouter:
@@ -175,6 +183,7 @@ def build_alert_channels(
     environment: EnvironmentConfig,
     secret_manager: SecretManager,
     runtime_paths: RuntimePaths | None = None,
+    capability_guard: CapabilityGuard | None | EllipsisType = ...,
 ) -> tuple[Mapping[str, AlertChannel], DefaultAlertRouter, AlertAuditLog]:
     """Tworzy i rejestruje kanały alertów + router + backend audytu."""
 
@@ -213,7 +222,9 @@ def build_alert_channels(
     channels: MutableMapping[str, AlertChannel] = {}
     offline_mode = bool(getattr(environment, "offline_mode", False))
     skipped_offline: list[str] = []
-    guard = get_capability_guard()
+    guard = (
+        get_capability_guard() if isinstance(capability_guard, EllipsisType) else capability_guard
+    )
 
     for entry in environment.alert_channels:
         channel_type, _, channel_key = entry.partition(":")
@@ -714,12 +725,16 @@ def _install_sms_provider_stub() -> None:
     """Instaluje minimalny rejestr dostawców SMS na potrzeby testów."""
 
     providers_module = sys.modules.get(_SMS_PROVIDERS_MODULE)
+    new_module = providers_module is None
     if providers_module is None:
         providers_module = ModuleType(_SMS_PROVIDERS_MODULE)
-        providers_module.DEFAULT_SMS_PROVIDERS = {}
+    providers: MutableMapping[str, object] = getattr(providers_module, "DEFAULT_SMS_PROVIDERS", {})
+    setattr(providers_module, "DEFAULT_SMS_PROVIDERS", providers)
+
+    if not hasattr(providers_module, "SmsProviderConfig"):
 
         @dataclass(slots=True)
-        class SmsProviderConfig:  # type: ignore[invalid-annotation]
+        class SmsProviderConfig:
             provider_id: str
             display_name: str
             api_base_url: str | None = None
@@ -728,40 +743,22 @@ def _install_sms_provider_stub() -> None:
             notes: str | None = None
             max_sender_length: int = 11
 
-        def get_sms_provider(key: str) -> SmsProviderConfig:
+        setattr(providers_module, "SmsProviderConfig", SmsProviderConfig)
+
+    if not hasattr(providers_module, "get_sms_provider"):
+
+        def get_sms_provider(key: str) -> object:
             try:
-                return providers_module.DEFAULT_SMS_PROVIDERS[key]
-            except KeyError as exc:  # pragma: no cover - diagnostyka testowa
-                raise KeyError(f"Brak zarejestrowanego dostawcy SMS '{key}'") from exc
+                return providers[key]
+            except KeyError as exc:
+                if new_module:
+                    raise KeyError(f"Brak zarejestrowanego dostawcy SMS '{key}'") from exc
+                raise
 
-        providers_module.SmsProviderConfig = SmsProviderConfig  # type: ignore[attr-defined]
-        providers_module.get_sms_provider = get_sms_provider  # type: ignore[attr-defined]
+        setattr(providers_module, "get_sms_provider", get_sms_provider)
+
+    if new_module:
         sys.modules[_SMS_PROVIDERS_MODULE] = providers_module
-    else:
-        providers_module.DEFAULT_SMS_PROVIDERS = getattr(
-            providers_module, "DEFAULT_SMS_PROVIDERS", {}
-        )
-
-        if not hasattr(providers_module, "SmsProviderConfig"):
-
-            @dataclass(slots=True)
-            class SmsProviderConfig:  # type: ignore[invalid-annotation]
-                provider_id: str
-                display_name: str
-                api_base_url: str | None = None
-                iso_country_code: str | None = None
-                supports_alphanumeric_sender: bool = False
-                notes: str | None = None
-                max_sender_length: int = 11
-
-            providers_module.SmsProviderConfig = SmsProviderConfig  # type: ignore[attr-defined]
-
-        if not hasattr(providers_module, "get_sms_provider"):
-
-            def get_sms_provider(key: str):
-                return providers_module.DEFAULT_SMS_PROVIDERS[key]
-
-            providers_module.get_sms_provider = get_sms_provider  # type: ignore[attr-defined]
 
     setattr(providers_module, _SMS_PROVIDERS_STUB_FLAG, True)
     get_provider_fn = getattr(providers_module, "get_sms_provider")

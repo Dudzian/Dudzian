@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -11,96 +12,66 @@ from typing import Any, Mapping, Sequence
 from textwrap import dedent
 from types import SimpleNamespace
 from dataclasses import is_dataclass
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 try:
-    import yaml  # type: ignore
+    import yaml
 except ModuleNotFoundError:  # pragma: no cover
-    yaml = None  # type: ignore
-
-pytestmark = pytest.mark.skipif(
-    yaml is None, reason="PyYAML nie jest zainstalowane w tym środowisku testowym."
-)
+    pytest.skip(
+        "PyYAML nie jest zainstalowane w tym środowisku testowym.",
+        allow_module_level=True,
+    )
 
 import tests._pathbootstrap  # noqa: F401  # pylint: disable=unused-import
 from tests._live_signature_fixtures import derive_fixture_hmac_key
 
-if yaml is not None:
-    from bot_core.config.loader import load_core_config
-    from bot_core.config.models import DecisionEngineTCOConfig, SMSProviderSettings
-    from bot_core.alerts import EmailChannel, SMSChannel, TelegramChannel
-    from bot_core.decision.models import DecisionCandidate, DecisionContext, RiskSnapshot
-    from bot_core.exchanges.base import (
-        AccountSnapshot,
-        Environment,
-        ExchangeAdapter,
-        ExchangeCredentials,
-        OrderRequest,
-    )
-    from bot_core.exchanges.binance import BinanceSpotAdapter
-    from bot_core.exchanges.bybit import BybitSpotAdapter
-    from bot_core.exchanges.coinbase import CoinbaseSpotAdapter
-    from bot_core.exchanges.kucoin import KuCoinSpotAdapter
-    from bot_core.exchanges.nowa_gielda import NowaGieldaSpotAdapter
-    from bot_core.exchanges.okx import OKXSpotAdapter
-    from bot_core.risk.engine import ThresholdRiskEngine
-    from bot_core.risk.repository import FileRiskRepository
-    from bot_core.risk.settings import RiskManagerSettings
-    from bot_core.runtime.bootstrap import (
-        BootstrapContext,
-        _DEFAULT_ADAPTERS,
-        _instantiate_adapter,
-        _apply_adapter_factory_specs,
-        _load_initial_tco_costs,
-        bootstrap_environment,
-        catalog_runtime_entrypoints,
-        extract_live_readiness_metadata,
-        get_registered_adapter_factories,
-        register_adapter_factory,
-        register_adapter_factory_from_path,
-        resolve_runtime_entrypoint,
-        parse_adapter_factory_cli_specs,
-        unregister_adapter_factory,
-        temporary_adapter_factories,
-    )
-    import bot_core.runtime.bootstrap as bootstrap_module
-    from bot_core.runtime.metrics_alerts import DEFAULT_UI_ALERTS_JSONL_PATH
-    from bot_core.security import SecretManager, SecretStorage, SecretStorageError
-    from bot_core.security.signing import build_hmac_signature
-else:
-
-    class SecretStorage:
-        pass
-
-    load_core_config = None  # type: ignore[assignment]
-    DecisionEngineTCOConfig = SMSProviderSettings = object  # type: ignore[assignment]
-    EmailChannel = SMSChannel = TelegramChannel = object  # type: ignore[assignment]
-    DecisionCandidate = DecisionContext = RiskSnapshot = object  # type: ignore[assignment]
-    AccountSnapshot = Environment = ExchangeAdapter = ExchangeCredentials = OrderRequest = object  # type: ignore[assignment]
-    BinanceSpotAdapter = BybitSpotAdapter = CoinbaseSpotAdapter = KuCoinSpotAdapter = (
-        NowaGieldaSpotAdapter
-    ) = OKXSpotAdapter = object  # type: ignore[assignment]
-    ThresholdRiskEngine = FileRiskRepository = RiskManagerSettings = object  # type: ignore[assignment]
-    BootstrapContext = object  # type: ignore[assignment]
-    _DEFAULT_ADAPTERS = {}  # type: ignore[assignment]
-    _instantiate_adapter = _apply_adapter_factory_specs = _load_initial_tco_costs = None  # type: ignore[assignment]
-    bootstrap_environment = catalog_runtime_entrypoints = extract_live_readiness_metadata = None  # type: ignore[assignment]
-    get_registered_adapter_factories = register_adapter_factory = (
-        register_adapter_factory_from_path
-    ) = None  # type: ignore[assignment]
-    resolve_runtime_entrypoint = parse_adapter_factory_cli_specs = unregister_adapter_factory = (
-        temporary_adapter_factories
-    ) = None  # type: ignore[assignment]
-    DEFAULT_UI_ALERTS_JSONL_PATH = ""  # type: ignore[assignment]
-    SecretManager = SecretStorageError = object  # type: ignore[assignment]
-    build_hmac_signature = None  # type: ignore[assignment]
-
-    class _BootstrapModuleStub:
-        def __getattr__(self, name: str):
-            raise RuntimeError("bootstrap module unavailable when PyYAML is missing")
-
-    bootstrap_module = _BootstrapModuleStub()  # type: ignore[assignment]
+from bot_core.config.loader import load_core_config
+from bot_core.config.models import DecisionEngineTCOConfig, RiskProfileConfig, SMSProviderSettings
+from bot_core.alerts import EmailChannel, SMSChannel, TelegramChannel
+from bot_core.decision.models import DecisionCandidate, DecisionContext, RiskSnapshot
+from bot_core.exchanges.base import (
+    AccountSnapshot,
+    Environment,
+    ExchangeAdapter,
+    ExchangeCredentials,
+    OrderRequest,
+)
+from bot_core.exchanges.binance import BinanceSpotAdapter
+from bot_core.exchanges.bybit import BybitSpotAdapter
+from bot_core.exchanges.coinbase import CoinbaseSpotAdapter
+from bot_core.exchanges.kucoin import KuCoinSpotAdapter
+from bot_core.exchanges.nowa_gielda import NowaGieldaSpotAdapter
+from bot_core.exchanges.okx import OKXSpotAdapter
+from bot_core.risk.engine import ThresholdRiskEngine
+from bot_core.risk.repository import FileRiskRepository
+from bot_core.risk.settings import RiskManagerSettings
+from bot_core.runtime.bootstrap import (
+    BootstrapContext,
+    _DEFAULT_ADAPTERS,
+    _instantiate_adapter,
+    _apply_adapter_factory_specs,
+    _load_initial_tco_costs,
+    bootstrap_environment,
+    catalog_runtime_entrypoints,
+    extract_live_readiness_metadata,
+    get_registered_adapter_factories,
+    register_adapter_factory,
+    register_adapter_factory_from_path,
+    resolve_runtime_entrypoint,
+    parse_adapter_factory_cli_specs,
+    unregister_adapter_factory,
+    temporary_adapter_factories,
+)
+import bot_core.runtime.bootstrap as bootstrap_module
+from bot_core.runtime.metrics_alerts import DEFAULT_UI_ALERTS_JSONL_PATH
+from bot_core.security import SecretManager, SecretStorage, SecretStorageError
+from bot_core.security.signing import build_hmac_signature
 
 
 @pytest.mark.parametrize(
@@ -475,57 +446,29 @@ def _prepare_signed_license_bundle(base_dir: Path) -> Mapping[str, Path]:
     }
 
 
-_RISK_TLS_CERT = """-----BEGIN CERTIFICATE-----
-MIIDCzCCAfOgAwIBAgIUXg2adJP0b1IzyHUIygGCz5e4CZswDQYJKoZIhvcNAQEL
-BQAwFTETMBEGA1UEAwwKdGVzdC5sb2NhbDAeFw0yNTEwMTIxMzUzMThaFw0yNjEw
-MTIxMzUzMThaMBUxEzARBgNVBAMMCnRlc3QubG9jYWwwggEiMA0GCSqGSIb3DQEB
-AQUAA4IBDwAwggEKAoIBAQCoTFYSrtuGtDlfV6zjE1YQZz8rDoW58bid8CcMXAA/
-6sXvCDYFepgjJpD1dDaXLIORNaoteLJLDwd/GbWhK589n/+KzLfnrS+vC+Y9/Zwr
-9mCJbQ6liPYleqidG98cY50nrru8IiLORWDDWPLMcNJbGuTkg+JUkmVhaLSmWF1u
-GLN+5IFJ+NXo3fUW5B1swcGYFlta0KelpNaatyMKQZZ7wO4QXp8H/ajBbXpWnE/n
-JAYOqdBS03+AVpy2Qr0HnCw8NxSur9pqLY4EDepPgowBaMuVv8XgG8+XYJm6y9HH
-r1sDd7u1Nq+EnqDfuwZ7HRe5sNQXCW8MwOp+kWqVgrGVAgMBAAGjUzBRMB0GA1Ud
-DgQWBBQgFv08KgCA0frYHzc8GrR6RFyi+jAfBgNVHSMEGDAWgBQgFv08KgCA0frY
-Hzc8GrR6RFyi+jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAP
-LvBg5dsZoS2IZXZMv89QTJsI2pndypdL8iQND7StJstgp57f18rOIqn6M3Hw+RwN
-NnFs84Jm9qrPRto8jd/sxFFEKYwraLOYadTdIorRYFNdoSYA8dQwh4vUbWLGL5pV
-EYrSDEItLWPznRLYx2O5NIo1sM6/LWDDSYbwE9EUCxrCFzF9TQT8lVLQDE2KTCbB
-EiSKc+jb0Y2FlBCTDbfpK3CrvS2nhP+Vh+M9iyacJNHEhbiEkam0wje5/6gDsBoi
-ouji8dqM2xUMITUW+BWHn/eDOqLss5ZlRbGTNm0Hq3CP7uf0u15r5QxBJjzZYddr
-WTcLAxCHylb4RYSCze+i
------END CERTIFICATE-----
-"""
-
-
-_RISK_TLS_KEY = """-----BEGIN PRIVATE KEY-----
-MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCoTFYSrtuGtDlf
-V6zjE1YQZz8rDoW58bid8CcMXAA/6sXvCDYFepgjJpD1dDaXLIORNaoteLJLDwd/
-GbWhK589n/+KzLfnrS+vC+Y9/Zwr9mCJbQ6liPYleqidG98cY50nrru8IiLORWDD
-WPLMcNJbGuTkg+JUkmVhaLSmWF1uGLN+5IFJ+NXo3fUW5B1swcGYFlta0KelpNaa
-tyMKQZZ7wO4QXp8H/ajBbXpWnE/nJAYOqdBS03+AVpy2Qr0HnCw8NxSur9pqLY4E
-DepPgowBaMuVv8XgG8+XYJm6y9HHr1sDd7u1Nq+EnqDfuwZ7HRe5sNQXCW8MwOp+
-kWqVgrGVAgMBAAECggEATxe89b/OdIJbWibancb3EfNruOD00Lu8XyE/QKw2A9Pi
-XKE3viBswkw8INaSVz54wHP/e6o25FZ2V/GtrcZR6oS4dDMclJkMCVBmzqhSzkhV
-+w/RK9NvlpKMDnXMR0u7TixslxBV2im5vWSeipzVBzLe8lPWuJcqZPpvt6NcmUHo
-dCVW+fqrZeTmYAMi4oCtCr9GqznYjK0Lpp1RaeGTEo9nzdULaR/9KcqjsMSUXrmY
-5JgGgA0iFLcA9EYCMC6C6kpLuimW5FYO+pNNhRPPGWA9Lti5UMjLAG9bgr4cnsLK
-PXaCYTlL95LGSq4JvMPwsytmSUnzDPejp+sEy8gXawKBgQDPssDA31r8tDpO7MRs
-fvmICQ0760EyQ17bpYZ6cKdfHfMfnEqaJU6MBurhkLA9EsajmYgHJQbCyX10Pso9
-3fcTlMCGsvFYT8F5iNkEjGg7PAKIEmjgufmOoip20+uKLCm2kFi4km/BY10EQ5sk
-znmFV61A6BMLu+cqnNpXYqOvCwKBgQDPb+nTVN8knCXn1CRc/JBvfZpktN0/INZ2
-Rlnjn/C1oVVhuXiAuvEfULs6wkViCNd9C6Sle69BCAu3rVX1D2YPAorUx5jp07sE
-2HrFIpLl15QqT5YuE6sOP+tXxLSF9J8SiJWYHGJBfHF8HXuci+wRXJb01mXkdAIN
-c4lLvMYF3wKBgFkKiRgmqRstKNItLwhUZyWqu8G0WX7y4vfHPp+/LAHbFR+4IUN0
-OvhM/uU04llMc1wvteFaPkvDlcUAJjPftMzwOJmGnXD+wDMaN+97QjQixfMP8WZm
-VFaRryLCN3hE9p0NxPtbzA1cS8RIN3rQCcjgjaYF2CRvqera08AiyYmBAoGAUlRt
-roXB5sretItbP1iyjr2AOLYcFcEXvWugo5pINB5rP9UYAaewqagmF2Uhmo490JB9
-cXyMizgBRo5STmglLpHovhjWFQAG+x5cY7+cJAMS+FQMHA+MVaSC6JvWtk/njriM
-/wlM6gbVF9ivxes275EbDOPHHwv4AJS5ikjLI2sCgYArrbobSUf8aDrs86EgS4Jb
-Nd1bjYx8SWC+uRyZNfsE/TllEtyrP8yWMP6Tq9S+uMXrHfcE1Rj7bj9fJYxeOzQe
-geENbbsvj9oU2pNPKWlwk861WMZcppkpmVHrgIIukGC+DSTWFntBGNyDRBdgE+gg
-ymp4BN4Riifev8GdFf+lMg==
------END PRIVATE KEY-----
-"""
+@pytest.fixture(scope="module")
+def bootstrap_tls_identity() -> tuple[bytes, bytes, str]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "bootstrap.test.invalid")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(hours=1))
+        .sign(key, hashes.SHA256())
+    )
+    cert_pem: bytes = certificate.public_bytes(serialization.Encoding.PEM)
+    key_pem: bytes = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    fingerprint = hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+    return cert_pem, key_pem, fingerprint
 
 
 def _create_signed_document(
@@ -688,7 +631,7 @@ def _prepare_manager() -> tuple[_MemorySecretStorage, SecretManager]:
     manager.store_secret_value("telegram_token", "telegram-secret", purpose="alerts:telegram")
     manager.store_secret_value(
         "smtp_credentials",
-        json.dumps({"username": "bot", "password": "secret"}),
+        json.dumps({"username": "bot", "password": secrets.token_urlsafe(24)}),
         purpose="alerts:email",
     )
     manager.store_secret_value(
@@ -758,7 +701,9 @@ def test_bootstrap_environment_initialises_components(tmp_path: Path) -> None:
     assert isinstance(context, BootstrapContext)
     assert context.environment.name == "binance_paper"
     assert context.risk_profile_name == "balanced"
-    assert context.risk_profile_config.name == "balanced"
+    risk_profile = context.risk_profile_config
+    assert isinstance(risk_profile, RiskProfileConfig)
+    assert risk_profile.name == "balanced"
     assert isinstance(context.risk_manager_settings, RiskManagerSettings)
     assert type(context.risk_manager_settings).__module__ == RiskManagerSettings.__module__
     assert context.risk_manager_settings.profile_name == "balanced"
@@ -1098,10 +1043,9 @@ def test_bootstrap_environment_live_exposes_checklist(
     metadata_path = context.metrics_ui_alerts_metadata.get("path")
     assert metadata_path is not None
     assert Path(str(metadata_path)).name == DEFAULT_UI_ALERTS_JSONL_PATH.name
-    assert (
-        Path(context.metrics_ui_alerts_metadata.get("absolute_path")).name
-        == DEFAULT_UI_ALERTS_JSONL_PATH.name
-    )
+    absolute_metadata_path = context.metrics_ui_alerts_metadata.get("absolute_path")
+    assert isinstance(absolute_metadata_path, (str, Path))
+    assert Path(absolute_metadata_path).name == DEFAULT_UI_ALERTS_JSONL_PATH.name
     assert context.metrics_jsonl_metadata is None
     if context.metrics_security_warnings is not None:
         assert isinstance(context.metrics_security_warnings, tuple)
@@ -2201,10 +2145,10 @@ def test_live_checklist_blocks_on_missing_document_in_pytest(
         json.dumps(credentials_payload),
     )
 
-    with pytest.raises(RuntimeError) as exc:
+    with pytest.raises(RuntimeError) as error:
         bootstrap_environment("binance_live", config_path=config_path, secret_manager=manager)
 
-    assert "kyc_packet" in str(exc.value)
+    assert "kyc_packet" in str(error.value)
 
 
 def test_sms_provider_fallback_without_providers_module(
@@ -2214,7 +2158,7 @@ def test_sms_provider_fallback_without_providers_module(
 
     module_name = "bot_core.alerts.channels.providers"
     monkeypatch.delitem(sys.modules, module_name, raising=False)
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     bootstrap_module._install_sms_provider_stub()
     stub_module = sys.modules[module_name]
@@ -2254,13 +2198,13 @@ def test_sms_provider_fallback_without_providers_module(
     registered = stub_module.DEFAULT_SMS_PROVIDERS["fallback"]
     assert registered == config
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_resolve_sms_provider_rejects_invalid_iso_code(monkeypatch: pytest.MonkeyPatch) -> None:
     module_name = "bot_core.alerts.channels.providers"
     monkeypatch.delitem(sys.modules, module_name, raising=False)
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     bootstrap_module._install_sms_provider_stub()
     stub_module = sys.modules[module_name]
@@ -2287,7 +2231,7 @@ def test_resolve_sms_provider_rejects_invalid_iso_code(monkeypatch: pytest.Monke
 
     assert "ISO 3166-1" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_resolve_sms_provider_normalizes_invalid_registry_iso(
@@ -2312,7 +2256,7 @@ def test_resolve_sms_provider_normalizes_invalid_registry_iso(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2335,7 +2279,7 @@ def test_resolve_sms_provider_normalizes_invalid_registry_iso(
     assert config.iso_country_code == "ZZ"
     assert "nieprawidłowy kod kraju" in caplog.text
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_rejects_unsupported_alphanumeric_sender(
@@ -2360,7 +2304,7 @@ def test_build_sms_channel_rejects_unsupported_alphanumeric_sender(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2386,7 +2330,7 @@ def test_build_sms_channel_rejects_unsupported_alphanumeric_sender(
 
     assert "operator go nie obsługuje" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_validates_sender_id_length(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2409,7 +2353,7 @@ def test_build_sms_channel_validates_sender_id_length(monkeypatch: pytest.Monkey
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2435,7 +2379,7 @@ def test_build_sms_channel_validates_sender_id_length(monkeypatch: pytest.Monkey
 
     assert "przekracza dopuszczalny limit" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_enforces_sender_id_min_length(
@@ -2460,7 +2404,7 @@ def test_build_sms_channel_enforces_sender_id_min_length(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2486,7 +2430,7 @@ def test_build_sms_channel_enforces_sender_id_min_length(
 
     assert "co najmniej trzy znaki" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_requires_sender_id_letter(
@@ -2511,7 +2455,7 @@ def test_build_sms_channel_requires_sender_id_letter(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2537,7 +2481,7 @@ def test_build_sms_channel_requires_sender_id_letter(
 
     assert "co najmniej jedną literę" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_rejects_duplicate_recipients(
@@ -2562,7 +2506,7 @@ def test_build_sms_channel_rejects_duplicate_recipients(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2588,7 +2532,7 @@ def test_build_sms_channel_rejects_duplicate_recipients(
 
     assert "zduplikowane numery odbiorców" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_requires_sender_id_when_flag_enabled(
@@ -2613,7 +2557,7 @@ def test_build_sms_channel_requires_sender_id_when_flag_enabled(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2639,7 +2583,7 @@ def test_build_sms_channel_requires_sender_id_when_flag_enabled(
 
     assert "nie dostarczono 'sender_id'" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_rejects_sender_id_without_flag(
@@ -2664,7 +2608,7 @@ def test_build_sms_channel_rejects_sender_id_without_flag(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2692,7 +2636,7 @@ def test_build_sms_channel_rejects_sender_id_without_flag(
         exc.value
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_validates_sender_id_charset(
@@ -2717,7 +2661,7 @@ def test_build_sms_channel_validates_sender_id_charset(
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2743,7 +2687,7 @@ def test_build_sms_channel_validates_sender_id_charset(
 
     assert "może zawierać wyłącznie litery A-Z, cyfry 0-9" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_validates_numeric_sender_format(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2766,7 +2710,7 @@ def test_build_sms_channel_validates_numeric_sender_format(monkeypatch: pytest.M
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2792,7 +2736,7 @@ def test_build_sms_channel_validates_numeric_sender_format(monkeypatch: pytest.M
 
     assert "formacie E.164" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_build_sms_channel_validates_recipient_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2815,7 +2759,7 @@ def test_build_sms_channel_validates_recipient_numbers(monkeypatch: pytest.Monke
         ),
     )
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
     settings = SMSProviderSettings(
         name="ops",
@@ -2841,7 +2785,7 @@ def test_build_sms_channel_validates_recipient_numbers(monkeypatch: pytest.Monke
 
     assert "formacie E.164" in str(exc.value)
 
-    bootstrap_module._get_alert_components.cache_clear()
+    bootstrap_module._clear_alert_component_cache()
 
 
 def test_bootstrap_environment_offline_disables_network_channels(tmp_path: Path) -> None:
@@ -2960,7 +2904,7 @@ def test_bootstrap_environment_detects_missing_permissions(tmp_path: Path) -> No
     manager.store_secret_value("telegram_token", "telegram-secret", purpose="alerts:telegram")
     manager.store_secret_value(
         "smtp_credentials",
-        json.dumps({"username": "bot", "password": "secret"}),
+        json.dumps({"username": "bot", "password": secrets.token_urlsafe(24)}),
         purpose="alerts:email",
     )
     manager.store_secret_value(
@@ -3530,13 +3474,17 @@ def test_bootstrap_metrics_risk_profiles_directory_metadata(tmp_path: Path) -> N
     assert any(entry["path"].endswith("lab.yaml") for entry in file_meta.get("files", []))
 
 
-def test_bootstrap_collects_risk_security_metadata(tmp_path: Path) -> None:
+def test_bootstrap_collects_risk_security_metadata(
+    tmp_path: Path, bootstrap_tls_identity: tuple[bytes, bytes, str]
+) -> None:
     tls_dir = tmp_path / "tls"
     tls_dir.mkdir()
     cert_path = tls_dir / "risk_cert.pem"
     key_path = tls_dir / "risk_key.pem"
-    cert_path.write_text(_RISK_TLS_CERT, encoding="utf-8")
-    key_path.write_text(_RISK_TLS_KEY, encoding="utf-8")
+    cert_pem, key_pem, expected_fingerprint = bootstrap_tls_identity
+    cert_path.write_bytes(cert_pem)
+    key_path.write_bytes(key_pem)
+    key_path.chmod(0o644)  # This fixture intentionally exercises unsafe key permissions.
 
     config_path = _write_config_custom(
         tmp_path,
@@ -3562,7 +3510,7 @@ def test_bootstrap_collects_risk_security_metadata(tmp_path: Path) -> None:
     certificates = certificate_meta.get("certificates")
     assert isinstance(certificates, list) and certificates
     fingerprint = certificates[0]["fingerprint_sha256"]
-    assert fingerprint == "a49ede6616a62c76e2affdf692aa103cfeb89ddbd1f0f03b13a8a3166aa63079"
+    assert fingerprint == expected_fingerprint
 
     auth_meta = context.risk_security_metadata.get("auth")
     assert isinstance(auth_meta, Mapping)
@@ -3576,14 +3524,17 @@ def test_bootstrap_collects_risk_security_metadata(tmp_path: Path) -> None:
 
 
 def test_bootstrap_collects_metrics_security_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bootstrap_tls_identity: tuple[bytes, bytes, str],
 ) -> None:
     tls_dir = tmp_path / "metrics_tls"
     tls_dir.mkdir()
     cert_path = tls_dir / "metrics_cert.pem"
     key_path = tls_dir / "metrics_key.pem"
-    cert_path.write_text(_RISK_TLS_CERT, encoding="utf-8")
-    key_path.write_text(_RISK_TLS_KEY, encoding="utf-8")
+    cert_pem, key_pem, expected_fingerprint = bootstrap_tls_identity
+    cert_path.write_bytes(cert_pem)
+    key_path.write_bytes(key_pem)
 
     if "bot_core.runtime.bootstrap" in sys.modules:
         monkeypatch.setattr(
@@ -3616,10 +3567,7 @@ def test_bootstrap_collects_metrics_security_metadata(
     assert isinstance(tls_meta, Mapping)
     certificates = tls_meta.get("certificate", {}).get("certificates", [])
     assert certificates
-    assert (
-        certificates[0]["fingerprint_sha256"]
-        == "a49ede6616a62c76e2affdf692aa103cfeb89ddbd1f0f03b13a8a3166aa63079"
-    )
+    assert certificates[0]["fingerprint_sha256"] == expected_fingerprint
 
     auth_meta = metadata.get("auth")
     assert isinstance(auth_meta, Mapping)

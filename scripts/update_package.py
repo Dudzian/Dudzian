@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from bot_core.security.fingerprint import decode_secret
 from bot_core.security.signing import build_hmac_signature
 from bot_core.security.update import verify_update_bundle
 from bot_core.security.update_bundle_utils import (
@@ -19,10 +18,24 @@ from bot_core.security.update_bundle_utils import (
     describe_update_directory,
     hash_file,
 )
+from core.update.archive_boundary import differential_base_reference
+from core.update.publication import require_disjoint
+from core.update.trusted_key import read_trusted_hmac_key
+from scripts._offline_update_cli import OfflineUpdateParser
 
 
-def build_package(args: argparse.Namespace) -> int:
+def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None) -> int:
     output_dir = Path(args.output_dir).expanduser()
+    key = signing_key
+    if args.key_file is not None:
+        if signing_key is not None:
+            raise ValueError("Podano więcej niż jedno źródło klucza HMAC")
+        for path in (output_dir, args.payload, args.diff, args.integrity_manifest):
+            if path:
+                require_disjoint([Path(path), args.key_file])
+        key = read_trusted_hmac_key(args.key_file)
+    if key is not None and args.diff:
+        differential_base_reference(args.base_id or "")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: dict[str, Any] = {
@@ -80,9 +93,8 @@ def build_package(args: argparse.Namespace) -> int:
     if args.metadata:
         manifest["metadata"] = json.loads(args.metadata)
 
-    if args.key:
-        key_bytes = decode_secret(args.key)
-        manifest["signature"] = build_hmac_signature(manifest, key=key_bytes, key_id=args.key_id)
+    if key is not None:
+        manifest["signature"] = build_hmac_signature(manifest, key=key, key_id=args.key_id)
 
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -92,6 +104,10 @@ def build_package(args: argparse.Namespace) -> int:
 
 def verify_package(args: argparse.Namespace) -> int:
     package_dir = Path(args.package_dir).expanduser()
+    key = None
+    if args.key_file is not None:
+        require_disjoint([package_dir, args.key_file])
+        key = read_trusted_hmac_key(args.key_file)
     manifest_path = package_dir / "manifest.json"
     if not manifest_path.exists():
         print(json.dumps({"status": "error", "error": f"Brak manifestu {manifest_path}"}))
@@ -108,12 +124,11 @@ def verify_package(args: argparse.Namespace) -> int:
                 json.dumps(signature_data, ensure_ascii=False), encoding="utf-8"
             )
 
-        key_bytes = decode_secret(args.key) if args.key else None
         result = verify_update_bundle(
             manifest_path=manifest_path,
             base_dir=package_dir,
             signature_path=signature_path,
-            hmac_key=key_bytes,
+            hmac_key=key,
             license_result=None,
         )
         if not result.is_successful:
@@ -127,6 +142,7 @@ def verify_package(args: argparse.Namespace) -> int:
 
     payload = {
         "status": "ok",
+        "signature_verified": key is not None and result.signature_valid,
         "artifacts": [artifact.path for artifact in result.manifest.artifacts],
     }
     print(json.dumps(payload, ensure_ascii=False))
@@ -177,7 +193,7 @@ def scan_packages(args: argparse.Namespace) -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Buduje i weryfikuje pakiety aktualizacji offline")
+    parser = OfflineUpdateParser(description="Buduje i weryfikuje pakiety aktualizacji offline")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     build_parser = subparsers.add_parser(
@@ -190,15 +206,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     build_parser.add_argument("--runtime", required=True)
     build_parser.add_argument("--payload", required=True, help="Pełny pakiet TAR")
     build_parser.add_argument("--diff", help="Łatka różnicowa")
-    build_parser.add_argument("--base-id", help="Identyfikator bazowej wersji dla łatki")
+    build_parser.add_argument("--base-id", help="Tożsamość bazy łatki w formacie ID@wersja")
     build_parser.add_argument("--integrity-manifest", dest="integrity_manifest")
     build_parser.add_argument("--metadata", help="Dodatkowe metadane JSON")
-    build_parser.add_argument("--key", help="Klucz HMAC do podpisu (hex/base64)")
+    build_parser.add_argument("--key-file", type=Path, help="Chroniony plik klucza HMAC")
     build_parser.add_argument("--key-id", help="Identyfikator klucza podpisującego")
 
     verify_parser = subparsers.add_parser("verify", help="Weryfikuje pakiet aktualizacji")
     verify_parser.add_argument("--package-dir", required=True)
-    verify_parser.add_argument("--key", help="Klucz HMAC do weryfikacji (hex/base64)")
+    verify_parser.add_argument("--key-file", type=Path, help="Chroniony plik klucza HMAC")
 
     scan_parser = subparsers.add_parser("scan", help="Generuje opis wszystkich pakietów w katalogu")
     scan_parser.add_argument("--packages-dir", required=True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -13,13 +14,15 @@ def _write_file(path: Path, content: str) -> Path:
     return path
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Synthetic trusted key fixture uses POSIX permissions")
 def test_build_and_verify_package(tmp_path: Path) -> None:
     payload_path = _write_file(tmp_path / "payload.tar", "payload-data")
     diff_path = _write_file(tmp_path / "payload.diff", "diff-data")
     integrity_path = _write_file(tmp_path / "integrity.json", json.dumps({"files": []}))
 
     output_dir = tmp_path / "package"
-    key_hex = "00112233445566778899AABBCCDDEEFF"
+    key_file = _write_file(tmp_path / "key", "utf8:synthetic-producer-key")
+    key_file.chmod(0o600)
 
     exit_code = update_package.main(
         [
@@ -39,13 +42,13 @@ def test_build_and_verify_package(tmp_path: Path) -> None:
             "--diff",
             str(diff_path),
             "--base-id",
-            "2024.03",
+            "pkg-1@2024.03",
             "--integrity-manifest",
             str(integrity_path),
             "--metadata",
             json.dumps({"required_modules": ["oem_updater"]}),
-            "--key",
-            key_hex,
+            "--key-file",
+            str(key_file),
             "--key-id",
             "build-key",
         ]
@@ -65,8 +68,8 @@ def test_build_and_verify_package(tmp_path: Path) -> None:
             "verify",
             "--package-dir",
             str(output_dir),
-            "--key",
-            key_hex,
+            "--key-file",
+            str(key_file),
         ]
     )
 
@@ -86,6 +89,35 @@ def test_verify_package_fails_without_manifest(tmp_path: Path) -> None:
     )
 
     assert exit_code == 1
+
+
+@pytest.mark.parametrize("option", ["--key", "--signing-key"])
+def test_update_builders_redact_historical_secret_argument(option, capsys) -> None:
+    from scripts.build import prepare_update_package
+
+    marker = "synthetic-argument-marker"
+    if option == "--key":
+        main = update_package.main
+        args = ["verify", "--package-dir", "unused"]
+    else:
+        main = prepare_update_package.main
+        args = [
+            "--target-dir",
+            "unused",
+            "--package-id",
+            "demo",
+            "--version",
+            "1",
+            "--platform",
+            "linux",
+            "--runtime",
+            "desktop",
+        ]
+    with pytest.raises(SystemExit) as stopped:
+        main([*args, f"{option}={marker}"])
+    assert stopped.value.code == 2
+    report = capsys.readouterr()
+    assert marker not in report.out + report.err
 
 
 def test_scan_packages_reports_results(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:

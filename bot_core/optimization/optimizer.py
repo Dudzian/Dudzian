@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 import itertools
 import logging
 import math
@@ -11,16 +12,48 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 from bot_core.config.models import StrategyOptimizationTaskConfig
 from bot_core.strategies.base import StrategyEngine
 from bot_core.strategies.catalog import StrategyCatalog, StrategyDefinition
 
-try:  # pragma: no cover - opcjonalna zależność
-    import optuna
-except Exception:  # pragma: no cover - środowiska bez optuna
-    optuna = None  # type: ignore[assignment]
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
+
+
+class _OptunaTrial(Protocol):
+    def suggest_float(
+        self, name: str, low: float, high: float, *, step: float | None = None
+    ) -> float: ...
+    def suggest_categorical(self, name: str, choices: Sequence[object]) -> object: ...
+
+
+class _OptunaStudy(Protocol):
+    def ask(self) -> _OptunaTrial: ...
+
+
+@runtime_checkable
+class _Optuna(Protocol):
+    def create_study(self, *, direction: str) -> _OptunaStudy: ...
+
+
+try:  # optional backend
+    _optuna_module = import_module("optuna")
+except Exception:
+    optuna: _Optuna | None = None
+else:
+    optuna = _optuna_module if isinstance(_optuna_module, _Optuna) else None
 
 
 StrategyEvaluator = Callable[
@@ -102,8 +135,15 @@ class _ScheduledTask:
 class StrategyOptimizer:
     """Przeprowadza optymalizację parametrów strategii korzystając z katalogu."""
 
-    def __init__(self, catalog: StrategyCatalog, *, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        catalog: StrategyCatalog,
+        *,
+        logger: logging.Logger | None = None,
+        capability_guard: CapabilityGuardInput = ...,
+    ) -> None:
         self._catalog = catalog
+        self._capability_guard = capability_guard
         self._logger = logger or logging.getLogger(__name__)
 
     # ------------------------------------------------------------------
@@ -153,11 +193,12 @@ class StrategyOptimizer:
             candidates.append({})
 
         for candidate in candidates:
+            metadata: Mapping[str, Any]
             parameters = dict(base_definition.parameters)
             parameters.update(candidate)
             try:
                 definition = self._clone_definition(base_definition, parameters)
-                engine = self._catalog.create(definition)
+                engine = self._catalog.create(definition, capability_guard=self._capability_guard)
             except Exception as exc:  # pragma: no cover - defensywne logowanie
                 self._logger.debug("Nie udało się zainicjalizować silnika strategii", exc_info=True)
                 score = -math.inf if maximize else math.inf
@@ -264,7 +305,7 @@ class StrategyOptimizer:
         if algorithm == "grid":
             # Rozszerz zakresy ciągłe na siatkę jeśli zdefiniowano krok.
             for key, (low, high, step) in search_bounds.items():
-                if step in (None, 0):
+                if step is None or step == 0:
                     continue
                 count = max(1, int(round((high - low) / float(step))))
                 values = [low + idx * float(step) for idx in range(count + 1)]
@@ -283,47 +324,24 @@ class StrategyOptimizer:
         if algorithm == "bayesian" and optuna is not None:
             study = optuna.create_study(direction="maximize")
 
-            def _objective(trial: "optuna.Trial") -> float:
-                candidate: dict[str, Any] = {}
+            for _ in range(max_trials):
+                trial = study.ask()
+                sample: dict[str, object] = {}
                 for key, (low, high, step) in continuous_items:
-                    if step in (None, 0):
-                        candidate[key] = trial.suggest_float(key, low, high)
-                    else:
-                        count = max(1, int(round((high - low) / float(step))))
-                        candidate[key] = trial.suggest_float(key, low, high, step=abs(float(step)))
-                for key, choices in categorical_items:
-                    candidate[key] = trial.suggest_categorical(key, list(choices))
-                # Optuna sama wywołuje ewaluację, tu jedynie zwracamy placeholder.
-                # Faktyczna ewaluacja następuje poza optuna w pętli optimize().
-                return 0.0
-
-            # Próbki generowane przez optuna – wykorzystamy sampler do wylosowania kandydatów.
-            sampler = study.sampler
-            for index in range(max_trials):
-                trial_id = study._storage.create_new_trial(study._study_id)  # type: ignore[attr-defined]
-                trial = optuna.trial.Trial(study, trial_id)
-                candidate: dict[str, Any] = {}
-                for key, (low, high, step) in continuous_items:
-                    if step in (None, 0):
-                        value = sampler.sample_float(study, trial, key, low, high)
-                    else:
-                        value = sampler.sample_float(
-                            study, trial, key, low, high, step=abs(float(step))
-                        )
-                    candidate[key] = value
+                    sample[key] = trial.suggest_float(
+                        key, low, high, step=abs(step) if step else None
+                    )
                 for key, choices in categorical_items:
                     if choices:
-                        candidate[key] = sampler.sample_categorical(
-                            study, trial, key, list(choices)
-                        )
-                yield candidate
+                        sample[key] = trial.suggest_categorical(key, list(choices))
+                yield sample
             return
 
         # Fallback adaptacyjny: początkowe próby losowe, potem zawężanie wokół najlepszego.
         for idx in range(max_trials):
             candidate: dict[str, Any] = {}
             for key, (low, high, step) in continuous_items:
-                if step not in (None, 0):
+                if step is not None and step != 0:
                     count = max(1, int(round((high - low) / float(step))))
                     index = idx % (count + 1)
                     candidate[key] = low + index * float(step)
@@ -410,7 +428,7 @@ class OptimizationScheduler:
             except Exception:
                 continue
             step_value = getattr(bound, "step", None)
-            if step_value in (None, ""):
+            if step_value is None or step_value == "":
                 step = None
             else:
                 try:

@@ -9,12 +9,17 @@ import os
 import platform
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from types import ModuleType
-from typing import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from bot_core.cloud import CloudRuntimeService
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -29,6 +34,7 @@ repo_entry = str(REPO_ROOT)
 if repo_entry not in sys.path:
     sys.path.insert(0, repo_entry)
 
+from bot_core.runtime.startup import StartupGate
 from bot_core.security.cloud_flag import (
     CloudFlagValidationError,
     validate_runtime_cloud_flag,
@@ -87,17 +93,31 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def _emit_ready(
-    payload: Mapping[str, object], *, ready_file: str | None, emit_stdout: bool
+    payload: Mapping[str, object],
+    *,
+    ready_file: str | None,
+    emit_stdout: bool,
+    startup: StartupGate | None = None,
 ) -> None:
+    publication = startup or StartupGate()
     serialized = json.dumps(payload, ensure_ascii=False)
     if ready_file:
         path = Path(ready_file).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(f"{path.name}.tmp")
-        tmp_path.write_text(serialized, encoding="utf-8")
-        tmp_path.replace(path)
+        publication.run(path.parent.mkdir, parents=True, exist_ok=True)
+        # Each publication owns its staging file. A cancelled publication can
+        # discard it without touching a different generation's ready file.
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as staged:
+            temporary = Path(staged.name)
+            try:
+                staged.write(serialized)
+                staged.close()
+                publication.run(temporary.replace, path)
+            finally:
+                temporary.unlink(missing_ok=True)
     if emit_stdout:
-        print(serialized, flush=True)
+        publication.run(print, serialized, flush=True)
 
 
 def _package_version() -> str:
@@ -195,11 +215,6 @@ def _build_ci_smoke_payload(config: _CiSmokeRuntimeConfig) -> dict[str, object]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    # Środowiska CI (szczególnie Windows) mogą nie przekazywać zmiennej
-    # BOT_CORE_LICENSE_PUBLIC_KEY pomimo ustawienia w teście. Ustawiamy
-    # deterministyczny stub tylko wtedy, gdy klucz nie jest obecny, aby
-    # nie wpływać na produkcję ani lokalne konfiguracje licencyjne.
-    os.environ.setdefault("BOT_CORE_LICENSE_PUBLIC_KEY", "11" * 32)
     _configure_logging(args.log_level)
     if args.ci_smoke:
         try:
@@ -268,40 +283,60 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     service = CloudRuntimeService(
         config,
-        ready_hook=lambda payload: _emit_ready(
+        ready_publisher=lambda payload, startup: _emit_ready(
             payload,
             ready_file=args.ready_file,
             emit_stdout=args.emit_stdout,
+            startup=startup,
         ),
         health_probe_path=args.health_file,
     )
 
-    stop_requested = False
+    return _serve_with_signals(service)
 
-    def _handle_signal(_signum, _frame) -> None:  # pragma: no cover - sygnały manualne
+
+def _serve_with_signals(service: CloudRuntimeService) -> int:
+    stop_requested = False
+    finished = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: object) -> None:
         nonlocal stop_requested
         stop_requested = True
-        service.stop()
+
+    def _supervise_shutdown() -> None:
+        while not finished.wait(0.05):
+            if stop_requested:
+                service.close()
+                return
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, _handle_signal)
 
+    watcher = threading.Thread(target=_supervise_shutdown, name="cloud-shutdown")
+    watcher.start()
     try:
-        service.start()
-    except Exception as exc:  # pragma: no cover - bootstrap
-        logging.getLogger(__name__).exception(
-            "Nie udało się uruchomić CloudRuntimeService: %s", exc
-        )
-        return 3
-
-    try:
-        service.wait()
-    except KeyboardInterrupt:  # pragma: no cover - fallback
-        service.stop()
-
-    if not stop_requested:
-        service.stop()
-    return 0
+        if stop_requested:
+            return 0
+        try:
+            service.start()
+        except Exception as exc:  # pragma: no cover - bootstrap
+            if stop_requested:
+                return 0
+            logging.getLogger(__name__).exception(
+                "Nie udało się uruchomić CloudRuntimeService: %s", exc
+            )
+            return 3
+        try:
+            service.wait()
+        except KeyboardInterrupt:  # pragma: no cover - fallback
+            pass
+        return 0
+    finally:
+        finished.set()
+        try:
+            service.close()
+        finally:
+            watcher.join()
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI

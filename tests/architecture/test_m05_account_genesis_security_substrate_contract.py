@@ -16,7 +16,9 @@ MARKDOWN = DOCS / "m05_account_genesis_security_substrate_contract.md"
 
 
 def load() -> dict:
-    return json.loads(MACHINE.read_text(encoding="utf-8"))
+    document = json.loads(MACHINE.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    return document
 
 
 def render(value: dict) -> str:
@@ -261,11 +263,13 @@ def test_generic_keyring_index_and_rotation_source_evidence() -> None:
     rotate_start = source.index("    def rotate_master_key(self) -> None:")
     next_section = source.index("    # Obsługa klucza głównego i indeksu", rotate_start)
     rotate_source = source[rotate_start:next_section]
-    assert "index = self._load_index()" in rotate_source
-    assert 'stored_keys = list(index.get("keys", {}).keys())' in rotate_source
-    assert "for storage_key in stored_keys:" in rotate_source
-    assert "self._keyring.get_password(self._service_name, storage_key)" in rotate_source
-    assert "self._unregister_key(storage_key)" in rotate_source
-    assert rotate_source.index("self._store_master_key(new_master, hwid_digest)") < (
-        rotate_source.index("for storage_key in stored_keys:")
-    )
+    assert "raise SecretStorageError(" in rotate_source
+    assert "reviewed controlled ceremony" in rotate_source
+    for unsafe_call in (
+        "self._load_index(",
+        "self._load_master_key(",
+        "self._store_master_key(",
+        "self._keyring.",
+        "self._unregister_key(",
+    ):
+        assert unsafe_call not in rotate_source

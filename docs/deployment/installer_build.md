@@ -45,13 +45,13 @@ Polecenia akceptują dodatkowe argumenty przekazywane bezpośrednio do
 ## Zależności runtime
 
 Instalator powinien zawierać wszystkie zależności wymagane przez backend giełdowy.
-Po dodaniu wsparcia CCXT do podstawowego pakietu należy upewnić się, że bundle
-obejmuje `ccxt>=4.0.0` oraz jego opcjonalne moduły sieciowe (`aiohttp`, `aiodns`,
-`pycares`), a także biblioteki AI (`lightgbm`, `numpy`, itp.). Od wydania Sprintu 9
+Bundle powinien zawierać wersję CCXT przypiętą przez projekt oraz wymagane
+zależności sieciowe i biblioteki AI z `deploy/packaging/requirements-desktop.lock`.
+Od wydania Sprintu 9
 skrypt `deploy/packaging/desktop_installer.py` odczytuje listę `bundle.wheels_extra`
 z profilu i kopiuje wskazane pliki/katalogi `.whl` do katalogu `wheels/` w bundlu.
 W środowiskach bez dostępu do internetu najprościej jest przygotować lokalne
-mirrorowanie paczek (`pip download ccxt aiodns pycares lightgbm`) i wskazać je w
+mirrorowanie paczek (`python -m pip download -r deploy/packaging/requirements-desktop.lock`) i wskazać je w
 profilu PyInstaller/Briefcase za pomocą pola `bundle.wheels_extra`.
 
 Wheel budowany z `pyproject.toml` zawiera obecnie zarówno pakiet `bot_core`, jak i

@@ -92,7 +92,7 @@ def build_offline_distribution(
         "package_path": str(package_path),
         "package_size": package_path.stat().st_size,
         "manifest": manifest_dict,
-        "signature_verified": signature is not None,
+        "signature_verified": signing_key is not None and signature is not None,
     }
 
     if rotation_registry_path and fingerprint:

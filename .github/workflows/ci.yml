@@ -54,9 +54,77 @@ jobs:
       - name: Install focused qualification dependencies
         id: dependencies
         shell: pwsh
-        run: >-
-          python -m pip install
-          pytest==9.0.2 PyYAML==6.0.3 cryptography==50.0.1 jsonschema==4.26.0
+        run: |
+          python -m pip install pytest==9.0.3 PyYAML==6.0.3 cryptography==50.0.1 jsonschema==4.26.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import importlib.metadata as md
+          import json, os, platform, re, subprocess, sys, tempfile
+          from pathlib import Path
+
+          def require(ok):
+              if not ok:
+                  raise RuntimeError("Incomplete or vulnerable installation")
+
+          def unique(pairs):
+              require(len(pairs) == len(dict(pairs)))
+              return dict(pairs)
+
+          def normalize(name):
+              require(re.fullmatch(r"[a-zA-Z0-9]+(?:[._-]+[a-zA-Z0-9]+)*", name))
+              return re.sub(r"[-_.]+", "-", name.lower())
+
+          def inventory(rows):
+              require(isinstance(rows, list) and rows)
+              result = {}
+              for row in rows:
+                  key, version = normalize(row["name"]), row["version"]
+                  require(key not in result and re.fullmatch(r"[a-zA-Z0-9._+!-]+", version))
+                  result[key] = version
+              return result
+
+          def validate(expected, report, code):
+              require(code == 0)
+              rows = json.loads(report, object_pairs_hook=unique)["dependencies"]
+              require(inventory(rows) == expected)
+              require(all("skip_reason" not in row and row["vulns"] == [] for row in rows))
+              return rows
+
+          def audit():
+              py = sys.executable
+              listing = subprocess.check_output([py, "-P", "-m", "pip", "list", "--format=json"],
+                                                cwd=os.environ["RUNNER_TEMP"])
+              actual = inventory(json.loads(listing, object_pairs_hook=unique))
+              # The checkout may contain build-time egg-info. Only compare installed metadata.
+              search = [p for p in sys.path if Path(p).resolve() != Path.cwd().resolve()]
+              installed = list(md.distributions(path=search))
+              require(actual == inventory([dict(name=d.name, version=d.version) for d in installed]))
+              require(actual["pytest"] == "9.0.3")
+              require("dudzian-bot" not in actual)
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+                  root = Path(folder)
+                  pins = root / "external.txt"
+                  pins.write_text("".join(f"{n}=={v}\n" for n, v in sorted(actual.items())), encoding="ascii")
+                  # Keep audit tooling outside the environment used by the native tests.
+                  subprocess.run([py, "-m", "venv", str(root / "audit")], check=True)
+                  auditor = root / "audit" / "Scripts" / "python.exe"
+                  subprocess.run([auditor, "-I", "-m", "pip", "install", "pip-audit==2.10.1"], check=True)
+                  proc = subprocess.run([auditor, "-I", "-m", "pip_audit", "--strict", "--disable-pip",
+                                         "--no-deps", "-r", str(pins), "--format", "json"], stdout=subprocess.PIPE)
+                  rows = validate(actual, proc.stdout, proc.returncode)
+              head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).split()
+              identity = {k: os.environ[k] for k in ("GITHUB_JOB", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                                                   "RUNNER_OS", "RUNNER_ARCH")}
+              proof = dict(identity, head=head, tree=tree, platform=platform.platform(), python=sys.version,
+                           pip_check=0, pip_audit=proc.returncode, inventory=json.loads(listing), dependencies=rows)
+              print(json.dumps(proof, sort_keys=True))
+
+          if __name__ == "__main__":
+              audit()
+          '@ | python -P -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require native Windows x64 and record environment
         shell: pwsh

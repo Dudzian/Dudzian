@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
-from bot_core.security.guards import get_capability_guard
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuard, CapabilityGuardInput
 
 _LOGGER = logging.getLogger(__name__)
 
 _AI_SIGNALS_MODULE = "ai_signals"
 
 
-def ensure_ai_signals_enabled(feature: str | None = None) -> None:
+def resolve_ai_capability_guard(guard: CapabilityGuardInput) -> CapabilityGuard | None:
+    from bot_core.security.guards import resolve_capability_guard
+
+    return resolve_capability_guard(guard)
+
+
+def ensure_ai_signals_enabled(
+    feature: str | None = None,
+    *,
+    capability_guard: CapabilityGuardInput = ...,
+) -> None:
     """Wymusza posiadanie modułu AI Signals dla wskazanej funkcji."""
 
-    guard = get_capability_guard()
+    guard = resolve_ai_capability_guard(capability_guard)
     if guard is None:
         _LOGGER.debug(
-            "Pomijam weryfikację modułu AI Signals dla %s – strażnik nie został zainstalowany.",
+            "Funkcja %s działa bez nakładki licencji offline.",
             feature or "funkcji AI",
         )
         return

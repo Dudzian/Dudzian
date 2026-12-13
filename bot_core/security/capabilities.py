@@ -73,7 +73,7 @@ class LicenseLimits:
 
         def _coerce_int(key: str) -> int | None:
             value = payload.get(key)
-            if value in (None, ""):
+            if value is None or value == "":
                 return None
             try:
                 return int(value)
@@ -176,10 +176,11 @@ def build_capabilities_from_payload(
 
     trial_raw = payload.get("trial")
     trial_payload = trial_raw if isinstance(trial_raw, Mapping) else {}
-    trial = LicenseTrialInfo(
-        enabled=_coerce_bool(trial_payload.get("enabled")),
-        expires_at=_parse_date(trial_payload.get("expires_at")),
-    )
+    trial_enabled = _coerce_bool(trial_payload.get("enabled"))
+    trial_expiry = _parse_date(trial_payload.get("expires_at"))
+    if trial_enabled and "expires_at" in trial_payload and trial_expiry is None:
+        raise ValueError("Nieprawidłowe pole trial.expires_at aktywnej licencji próbnej.")
+    trial = LicenseTrialInfo(enabled=trial_enabled, expires_at=trial_expiry)
 
     maintenance_until = _parse_date(payload.get("maintenance_until"))
     maintenance = LicenseMaintenanceWindow(until=maintenance_until)

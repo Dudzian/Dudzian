@@ -129,6 +129,7 @@ def _ensure_background_loop() -> asyncio.AbstractEventLoop | None:
 
         def _runner() -> None:
             global _background_loop
+            loop: asyncio.AbstractEventLoop
             if sys.platform == "win32":
                 try:
                     loop = asyncio.SelectorEventLoop()
@@ -137,7 +138,9 @@ def _ensure_background_loop() -> asyncio.AbstractEventLoop | None:
             else:
                 loop = asyncio.new_event_loop()
             try:
-                loop.set_name("DatabaseManagerBackgroundLoop")
+                set_name = getattr(loop, "set_name", None)
+                if callable(set_name):
+                    set_name("DatabaseManagerBackgroundLoop")
             except Exception:
                 pass
             asyncio.set_event_loop(loop)
@@ -168,7 +171,7 @@ def _ensure_background_loop() -> asyncio.AbstractEventLoop | None:
                                 "db_manager/background_loop_shutdown_error: pending task snapshot failed: %s",
                                 exc,
                             )
-                            pending = []
+                            pending = set()
                         for task in pending:
                             try:
                                 task.cancel()
@@ -322,6 +325,7 @@ def _format_loop_tasks(tasks: List[asyncio.Task[Any]]) -> str:
             name = task.get_name()
         except Exception:  # pragma: no cover - defensywne
             name = None
+        done: bool | str
         try:
             done = task.done()
         except Exception:  # pragma: no cover - defensywne
@@ -345,10 +349,11 @@ def _coro_qualname(coro: Coroutine[Any, Any, Any]) -> str | None:
         name = getattr(coro, "__qualname__", None) or getattr(coro, "__name__", None)
     except Exception:  # pragma: no cover - defensywne
         name = None
-    if name:
+    if isinstance(name, str) and name:
         return name
     try:
-        return getattr(getattr(coro, "cr_code", None), "co_qualname", None)
+        name = getattr(getattr(coro, "cr_code", None), "co_qualname", None)
+        return name if isinstance(name, str) else None
     except Exception:  # pragma: no cover - defensywne
         return None
 
@@ -489,7 +494,9 @@ def _loop_name(loop: asyncio.AbstractEventLoop | None) -> str | None:
     if loop is None:
         return None
     try:
-        return loop.get_name()
+        get_name = getattr(loop, "get_name", None)
+        name = get_name() if callable(get_name) else None
+        return name if isinstance(name, str) else None
     except Exception:
         return None
 
@@ -1174,6 +1181,13 @@ def _allow_when_closing(
     return method
 
 
+def _require_row_id(value: object) -> int:
+    """Enforce the integer primary key contract before a transaction commits."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("Database row ID must be an integer.")
+    return value
+
+
 class DatabaseManager:
     """
     Główna klasa obsługująca bazę danych (async) + sync wrapper.
@@ -1366,8 +1380,7 @@ class DatabaseManager:
                 ):
                     engine_kwargs["poolclass"] = NullPool
                     logger.debug(
-                        "DatabaseManager using NullPool for sqlite+aiosqlite (url=%s platform=%s test_mode=%s)",
-                        self.db_url,
+                        "DatabaseManager using NullPool for sqlite+aiosqlite (platform=%s test_mode=%s)",
                         sys.platform,
                         _is_test_mode(),
                     )
@@ -1387,7 +1400,7 @@ class DatabaseManager:
         await self._apply_migrations()
 
         if create:
-            logger.info("Database initialized (url=%s)", self.db_url)
+            logger.info("Database initialized")
 
     @_dispatch_to_db_loop
     @_allow_when_closing
@@ -1605,12 +1618,12 @@ class DatabaseManager:
             q = await s.execute(select(EngineUser).where(EngineUser.email == email_norm))
             existing = q.scalar_one_or_none()
             if existing:
-                return existing.id
+                return _require_row_id(existing.id)
 
             rec = EngineUser(email=email_norm)
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def log(
@@ -1643,7 +1656,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def get_positions(
@@ -1687,7 +1700,7 @@ class DatabaseManager:
                     if o.extra is not None:
                         existing.extra = json.dumps(o.extra)
                     await s.flush()
-                    return existing.id
+                    return _require_row_id(existing.id)
 
             rec = Order(
                 symbol=o.symbol,
@@ -1703,7 +1716,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def update_order_status(
@@ -1763,7 +1776,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_trades(
@@ -1805,7 +1818,7 @@ class DatabaseManager:
                 existing.unrealized_pnl = p.unrealized_pnl
                 existing.mode = p.mode
                 await s.flush()
-                return existing.id
+                return _require_row_id(existing.id)
 
             rec = Position(
                 symbol=p.symbol,
@@ -1817,7 +1830,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def close_position(self, symbol: str) -> None:
@@ -1854,7 +1867,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_equity_curve(
@@ -1891,7 +1904,7 @@ class DatabaseManager:
             )
             session.add(rec)
             await session.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_performance_metrics(
@@ -1929,7 +1942,7 @@ class DatabaseManager:
             )
             session.add(rec)
             await session.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_risk_limits(
@@ -1988,7 +2001,7 @@ class DatabaseManager:
             )
             session.add(rec)
             await session.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_risk_audits(
@@ -2059,7 +2072,7 @@ class DatabaseManager:
             )
             session.add(rec)
             await session.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_rate_limit_snapshots(
@@ -2107,7 +2120,7 @@ class DatabaseManager:
             )
             session.add(rec)
             await session.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_security_audit(
@@ -2143,7 +2156,7 @@ class DatabaseManager:
             )
             s.add(rec)
             await s.flush()
-            return rec.id
+            return _require_row_id(rec.id)
 
     @_dispatch_to_db_loop
     async def fetch_logs(
@@ -2255,7 +2268,9 @@ class DatabaseManager:
         def __init__(self, outer: "DatabaseManager") -> None:
             self._outer = outer
 
-        def _run(self, coro, *, timeout: float | None = None):
+        def _run(
+            self, coro: Coroutine[object, object, _TrackT], *, timeout: float | None = None
+        ) -> _TrackT:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -2270,7 +2285,7 @@ class DatabaseManager:
 
             if _disable_background_loop():
 
-                async def _runner():
+                async def _runner() -> _TrackT:
                     self._outer._loop = asyncio.get_running_loop()
                     try:
                         return await self._outer._track(coro)
@@ -2322,7 +2337,7 @@ class DatabaseManager:
             return self._run(self._outer.init_db(create=create))
 
         def close(self) -> None:
-            return self._run(self._outer.close())
+            self._run(self._outer.close())
 
         def ensure_user(self, email: str) -> int:
             return self._run(self._outer.ensure_user(email))

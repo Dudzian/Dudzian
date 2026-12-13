@@ -14,20 +14,16 @@ from typing import Any, Mapping
 
 import pytest
 
+from bot_core import cloud
+from bot_core.cloud import CloudRuntimeService, CloudServerConfig
 from bot_core.security.signing import build_hmac_signature, canonical_json_bytes
 
-# --- Importy z bot_core.cloud (z fallbackiem na CloudRuntimeState) ---
-try:
-    from bot_core.cloud import CloudRuntimeService, CloudServerConfig, CloudRuntimeState  # type: ignore
-except Exception:
-    from bot_core.cloud import CloudRuntimeService, CloudServerConfig  # type: ignore
 
-    class CloudRuntimeState(str, Enum):
-        """
-        Fallback tylko do testów: wystarczy, żeby plik się importował.
-        """
+class _FallbackCloudRuntimeState(str, Enum):
+    UNKNOWN = "unknown"
 
-        UNKNOWN = "unknown"
+
+CloudRuntimeState: type[Enum] = getattr(cloud, "CloudRuntimeState", _FallbackCloudRuntimeState)
 
 
 # --- Helpers ---
@@ -122,7 +118,8 @@ def _invoke_cloud_cli(
 
     env = os.environ.copy()
     env["CLOUD_RUNTIME_FLAG_SECRET"] = f"base64:{base64.b64encode(secret).decode('ascii')}"
-    env.setdefault("BOT_CORE_LICENSE_PUBLIC_KEY", "11" * 32)
+    env.pop("BOT_CORE_LICENSE_PATH", None)
+    env.pop("BOT_CORE_LICENSE_PUBLIC_KEY", None)
     # Windows runners w GitHub Actions potrafią buforować stdout pythonowego
     # subprocessu, co utrudnia diagnostykę przy ewentualnym błędzie startu.
     env.setdefault("PYTHONUNBUFFERED", "1")

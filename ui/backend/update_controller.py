@@ -124,13 +124,14 @@ class OfflineUpdateController(QObject):
             self.importFailed.emit(f"Brak pliku {candidate}")
             return False
 
+        signing_key = self._signing_key
         self._set_busy(True)
         try:
             result = import_offline_package(
                 candidate,
                 self._packages_directory,
                 expected_fingerprint=self._fingerprint,
-                hmac_key=self._signing_key,
+                hmac_key=signing_key,
             )
         except OfflinePackageError as exc:
             LOGGER.warning("Weryfikacja pakietu %s nie powiodła się: %s", candidate, exc)
@@ -154,7 +155,9 @@ class OfflineUpdateController(QObject):
             self._set_busy(False)
 
         self._set_last_package(result)
-        details = f"Zainstalowano {result.manifest.package_id} {result.manifest.version}"
+        details = f"Zaimportowano {result.manifest.package_id} {result.manifest.version}"
+        if signing_key is None:
+            details += " z zaufanego nośnika. Podpis pozostaje niezweryfikowany."
         self._set_status("updateDialog.status.success", details)
         self.importCompleted.emit(result.target_directory.as_posix())
         return True

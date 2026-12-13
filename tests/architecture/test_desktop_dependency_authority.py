@@ -113,7 +113,7 @@ def test_windows_build_tooling_authority_is_exact_and_separate_from_runtime() ->
     assert tooling == {
         "iniconfig": "2.3.0",
         "pluggy": "1.6.0",
-        "pytest": "9.0.2",
+        "pytest": "9.0.3",
     }
     runtime = locked_versions(LOCK)
     assert "pytest" not in runtime

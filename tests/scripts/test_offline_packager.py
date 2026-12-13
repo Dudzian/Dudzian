@@ -15,7 +15,7 @@ class DummyArgs(argparse.Namespace):
 
 
 @pytest.fixture(autouse=True)
-def freeze_default_docs(monkeypatch, tmp_path):
+def freeze_default_docs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Ensure DEFAULT_DOCS points to a deterministic location during tests."""
     docs_root = tmp_path / "default_docs"
     docs_root.mkdir()
@@ -35,7 +35,9 @@ def _create_sample_tree(root: Path, name: str, files: dict[str, str]) -> Path:
     return base
 
 
-def test_build_offline_bundle_copies_resources(tmp_path, monkeypatch):
+def test_build_offline_bundle_copies_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     output = tmp_path / "dist"
     ui_build = tmp_path / "ui_build"
     ui_build.mkdir()
@@ -51,7 +53,7 @@ def test_build_offline_bundle_copies_resources(tmp_path, monkeypatch):
 
     installer_archive = output / "installer" / "bot_shell.tar.gz"
 
-    def fake_build_bundle(args: argparse.Namespace) -> Path:
+    def fake_build_bundle(args: argparse.Namespace, *, signing_key: bytes | None = None) -> Path:
         installer_archive.parent.mkdir(parents=True, exist_ok=True)
         installer_archive.write_text("installer", encoding="utf-8")
         return installer_archive
@@ -67,7 +69,6 @@ def test_build_offline_bundle_copies_resources(tmp_path, monkeypatch):
         docs=str(docs_dir),
         extra=[str(extra_dir), str(extra_file)],
         updater_script="scripts/updater.py",
-        signing_key=None,
         platform="linux",
     )
 
@@ -103,7 +104,9 @@ def test_build_offline_bundle_copies_resources(tmp_path, monkeypatch):
     assert copied_extra_dir_file.exists()
 
 
-def test_build_offline_bundle_uses_default_docs(tmp_path, monkeypatch, freeze_default_docs):
+def test_build_offline_bundle_uses_default_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, freeze_default_docs: Path
+) -> None:
     output = tmp_path / "dist"
     ui_build = tmp_path / "ui_build"
     ui_build.mkdir()
@@ -115,7 +118,7 @@ def test_build_offline_bundle_uses_default_docs(tmp_path, monkeypatch, freeze_de
 
     installer_archive = output / "installer" / "bot_shell.tar.gz"
 
-    def fake_build_bundle(args: argparse.Namespace) -> Path:
+    def fake_build_bundle(args: argparse.Namespace, *, signing_key: bytes | None = None) -> Path:
         installer_archive.parent.mkdir(parents=True, exist_ok=True)
         installer_archive.write_text("installer", encoding="utf-8")
         return installer_archive
@@ -131,7 +134,6 @@ def test_build_offline_bundle_uses_default_docs(tmp_path, monkeypatch, freeze_de
         docs=None,
         extra=[],
         updater_script="scripts/updater.py",
-        signing_key=None,
         platform="linux",
     )
 

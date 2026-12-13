@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from bot_core.database import CURRENT_SCHEMA_VERSION, DatabaseManager
+from bot_core.database.manager import _require_row_id
 
 
 def _run(coro):
@@ -26,6 +27,12 @@ def db(tmp_path: Path):
 def test_initialization(db):
     version = _run(db.get_schema_version())
     assert version == CURRENT_SCHEMA_VERSION
+
+
+@pytest.mark.parametrize("value", [None, True, "42"])
+def test_row_id_refuses_noninteger_values(value: object) -> None:
+    with pytest.raises(TypeError, match="Database row ID must be an integer"):
+        _require_row_id(value)
 
 
 def test_order_and_trade_roundtrip(db):
@@ -60,6 +67,7 @@ def test_order_and_trade_roundtrip(db):
 
 def test_logging_and_metrics(db):
     user_id = _run(db.ensure_user("native@example.com"))
+    assert _run(db.ensure_user(" Native@Example.Com ")) == user_id
     _run(db.log(user_id, "INFO", "hello", category="system", context={"foo": "bar"}))
     logs = _run(db.fetch_logs(level="INFO", source="system", limit=5))
     assert logs and logs[0]["message"] == "hello"

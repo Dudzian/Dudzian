@@ -6,10 +6,13 @@ import logging
 import socket
 import threading
 from dataclasses import dataclass
-from typing import Tuple
+from typing import TYPE_CHECKING, Tuple
 
 from bot_core.observability.metrics import MetricsRegistry, get_global_metrics_registry
 from bot_core.observability.server import MetricsHTTPServer, start_http_server
+
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,11 +37,13 @@ class LocalPrometheusExporter:
         port: int = 0,
         metrics_path: str = "/metrics",
         registry: MetricsRegistry | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
         self._host = host
         self._port = port
         self._metrics_path = metrics_path
         self._registry = registry or get_global_metrics_registry()
+        self._capability_guard = capability_guard
         self._server: MetricsHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -53,6 +58,8 @@ class LocalPrometheusExporter:
         if self._server is None:
             return None
         host, port = self._server.server_address
+        if isinstance(host, bytes):
+            host = host.decode("ascii")
         path = self._metrics_path or "/metrics"
         if not path.startswith("/"):
             path = "/" + path
@@ -67,6 +74,7 @@ class LocalPrometheusExporter:
                 self._host,
                 registry=self._registry,
                 metrics_path=self._metrics_path,
+                capability_guard=self._capability_guard,
             )
         except OSError as exc:  # pragma: no cover - brak zasobów
             _LOGGER.error("Nie udało się uruchomić eksportera Prometheus: %s", exc)

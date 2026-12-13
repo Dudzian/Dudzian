@@ -19,7 +19,11 @@ from bot_core.marketplace import (
     verify_preset_signature,
 )
 from bot_core.security.hwid import HwIdProvider, HwIdProviderError
-from bot_core.security.guards import get_capability_guard
+from bot_core.security.guards import (
+    CapabilityGuardInput,
+    USE_GLOBAL_CAPABILITY_GUARD,
+    resolve_capability_guard,
+)
 from bot_core.security.signing import build_hmac_signature
 from bot_core.security.license import (
     _coerce_license_identifier,
@@ -496,13 +500,17 @@ class StrategyEngineSpec:
             model = self.config_schema.model_validate(parameters)
         except ValidationError as exc:  # pragma: no cover - błędy raportowane w create()
             raise exc
-        return model.model_dump()
+        validated: Mapping[str, Any] = model.model_dump()
+        return validated
 
 
 def _ensure_capability_allowed(
-    spec: StrategyEngineSpec, *, strategy_name: str | None = None
+    spec: StrategyEngineSpec,
+    *,
+    strategy_name: str | None = None,
+    capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
 ) -> None:
-    guard = get_capability_guard()
+    guard = resolve_capability_guard(capability_guard)
     if guard is None or not spec.capability:
         return
     message = (
@@ -513,8 +521,10 @@ def _ensure_capability_allowed(
     guard.require_strategy(spec.capability, message=message)
 
 
-def _is_capability_allowed(spec: StrategyEngineSpec) -> bool:
-    guard = get_capability_guard()
+def _is_capability_allowed(
+    spec: StrategyEngineSpec, capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD
+) -> bool:
+    guard = resolve_capability_guard(capability_guard)
     if guard is None or not spec.capability:
         return True
     try:
@@ -580,7 +590,7 @@ class StrategyCatalog:
                 if isinstance(candidate, str):
                     preset_id = candidate
             raise StrategyPresetValidationError.from_validation(exc, preset_id=preset_id) from exc
-        normalized = schema.model_dump()
+        normalized: Mapping[str, Any] = schema.model_dump()
         if self._registry:
             missing: list[str] = []
             strategies_payload = normalized.get("strategies") or ()
@@ -1268,9 +1278,16 @@ class StrategyCatalog:
             raise KeyError(f"Nie znaleziono silnika strategii: {engine}")
         return self._registry[key]
 
-    def create(self, definition: StrategyDefinition) -> StrategyEngine:
+    def create(
+        self,
+        definition: StrategyDefinition,
+        *,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
+    ) -> StrategyEngine:
         spec = self.get(definition.engine)
-        _ensure_capability_allowed(spec, strategy_name=definition.name)
+        _ensure_capability_allowed(
+            spec, strategy_name=definition.name, capability_guard=capability_guard
+        )
         if definition.license_tier != spec.license_tier:
             raise ValueError(
                 f"Strategy '{definition.name}' requires license tier '{definition.license_tier}' "
@@ -1322,13 +1339,15 @@ class StrategyCatalog:
         spec = self.get(definition.engine)
         return tuple(dict.fromkeys((*spec.default_tags, *definition.tags)))
 
-    def describe_engines(self) -> Sequence[Mapping[str, object]]:
+    def describe_engines(
+        self, *, capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD
+    ) -> Sequence[Mapping[str, object]]:
         """Buduje listę zarejestrowanych silników wraz z metadanymi."""
 
         summary: list[Mapping[str, object]] = []
         for key in sorted(self._registry):
             spec = self._registry[key]
-            if not _is_capability_allowed(spec):
+            if not _is_capability_allowed(spec, capability_guard):
                 continue
             payload: dict[str, object] = {
                 "engine": spec.key,
@@ -1760,6 +1779,7 @@ class StrategyPresetWizard:
         entries: Sequence[Mapping[str, Any]],
         *,
         metadata: Mapping[str, Any] | None = None,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
     ) -> Mapping[str, Any]:
         if not name:
             raise ValueError("Preset name is required")
@@ -1768,7 +1788,7 @@ class StrategyPresetWizard:
 
         strategies: list[dict[str, Any]] = []
         for entry in entries:
-            strategies.append(self._build_entry(entry))
+            strategies.append(self._build_entry(entry, capability_guard=capability_guard))
 
         payload: dict[str, Any] = {
             "name": name,
@@ -1779,14 +1799,16 @@ class StrategyPresetWizard:
             payload["metadata"] = dict(metadata)
         return payload
 
-    def _build_entry(self, entry: Mapping[str, Any]) -> dict[str, Any]:
+    def _build_entry(
+        self, entry: Mapping[str, Any], *, capability_guard: CapabilityGuardInput
+    ) -> dict[str, Any]:
         engine_name = str(entry.get("engine") or "").strip()
         if not engine_name:
             raise ValueError("Preset entry must define an engine")
         spec = self._catalog.get(engine_name)
 
         name = str(entry.get("name") or spec.key)
-        _ensure_capability_allowed(spec, strategy_name=name)
+        _ensure_capability_allowed(spec, strategy_name=name, capability_guard=capability_guard)
         parameters = dict(entry.get("parameters") or {})
         risk_profile = entry.get("risk_profile")
         user_tags = tuple(entry.get("tags") or ())

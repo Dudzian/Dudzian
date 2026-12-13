@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping, MutableMapping, Sequence
+from typing import Iterable, Mapping, MutableMapping, Sequence, SupportsIndex, SupportsInt, cast
 
 from bot_core.security.hwid import HwIdProvider, HwIdProviderError
 from bot_core.security.signing import (
@@ -23,6 +23,8 @@ from bot_core.security.signing import (
     canonical_json_bytes,
     validate_hmac_signature,
 )
+
+from core.update.archive_boundary import differential_base_reference
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -287,7 +289,18 @@ class DeltaUpdateBuilder:
         results: list[DeltaUpdateResult] = []
         for manifest_path in self._base_manifests:
             base_manifest = _load_manifest(manifest_path)
-            base_version = str(base_manifest.get("version") or "unknown")
+            base_version = base_manifest.get("version")
+            if not isinstance(base_version, str) or not base_version.strip():
+                raise ValueError("The base manifest requires a version")
+            for name in ("bundle", "platform"):
+                base_value = base_manifest.get(name)
+                target_value = context.manifest.get(name)
+                if (
+                    base_value is not None
+                    and target_value is not None
+                    and base_value != target_value
+                ):
+                    raise ValueError(f"The base manifest belongs to a different {name}")
             delta_archive = self._create_delta_archive(base_manifest, context, base_version)
             results.append(delta_archive)
         return results
@@ -325,12 +338,13 @@ class DeltaUpdateBuilder:
 
         with tempfile.TemporaryDirectory(prefix="core_delta_") as temp_dir:
             temp_dir_path = Path(temp_dir)
+            staged_files: list[str] = []
             metadata = {
                 "bundle": context.bundle_name,
                 "platform": context.platform,
                 "base_version": base_version,
                 "target_version": context.version,
-                "changed_files": [],
+                "changed_files": staged_files,
                 "removed_files": removed,
             }
             for relative_path in sorted(changed):
@@ -340,7 +354,7 @@ class DeltaUpdateBuilder:
                 archive_path = temp_dir_path / relative_path
                 archive_path.parent.mkdir(parents=True, exist_ok=True)
                 archive_path.write_bytes(source.read_bytes())
-                metadata["changed_files"].append(relative_path)
+                staged_files.append(relative_path)
 
             metadata_path = temp_dir_path / "delta.json"
             metadata_path.write_text(
@@ -366,7 +380,7 @@ class DeltaUpdateBuilder:
         return DeltaUpdateResult(
             base_version=base_version,
             archive_path=delta_path,
-            changed_files=metadata["changed_files"],
+            changed_files=staged_files,
             removed_files=removed,
             metadata=dict(metadata),
         )
@@ -471,6 +485,11 @@ class UpdatePackageBuilder:
         deltas: Sequence[DeltaUpdateResult],
         delta_manifests: Sequence[DeltaManifestResult],
     ) -> list[UpdatePackageResult]:
+        references = [f"{self._package_id}@{delta.base_version}" for delta in deltas]
+        for reference in references:
+            differential_base_reference(reference)
+        if len(references) != len(set(references)):
+            raise ValueError("Duplicate differential base version")
         self._output_dir.mkdir(parents=True, exist_ok=True)
         package_root = self._output_dir / f"{self._package_id}-{context.version}"
         if package_root.exists():
@@ -515,38 +534,44 @@ class UpdatePackageBuilder:
         delta_dir = package_root / "delta"
         delta_dir.mkdir(exist_ok=True)
         manifest_map = {manifest.base_version: manifest for manifest in delta_manifests}
-        for delta in deltas:
+        for delta, reference in zip(deltas, references, strict=True):
             target_path = delta_dir / delta.archive_path.name
             shutil.copy2(delta.archive_path, target_path)
             sha384 = _hash_file(target_path, "sha384")
             sha256 = _hash_file(target_path, "sha256")
             artifacts.append(
                 {
-                    "path": str(Path("delta") / target_path.name),
+                    "path": (Path("delta") / target_path.name).as_posix(),
                     "sha384": sha384,
                     "sha256": sha256,
                     "size": target_path.stat().st_size,
                     "type": "diff",
-                    "base_id": delta.base_version,
+                    "base_id": reference,
                 }
             )
             manifest_entry = manifest_map.get(delta.base_version)
             if manifest_entry is not None:
                 manifest_target = delta_dir / manifest_entry.manifest_path.name
                 shutil.copy2(manifest_entry.manifest_path, manifest_target)
-                metadata.setdefault("delta_manifests", []).append(
+                manifest_entries = cast(
+                    list[dict[str, str]], metadata.setdefault("delta_manifests", [])
+                )
+                manifest_entries.append(
                     {
                         "base_version": delta.base_version,
-                        "path": str(Path("delta") / manifest_target.name),
+                        "path": (Path("delta") / manifest_target.name).as_posix(),
                     }
                 )
                 if manifest_entry.signature_path is not None:
                     signature_target = delta_dir / manifest_entry.signature_path.name
                     shutil.copy2(manifest_entry.signature_path, signature_target)
-                    metadata.setdefault("delta_signatures", []).append(
+                    signature_entries = cast(
+                        list[dict[str, str]], metadata.setdefault("delta_signatures", [])
+                    )
+                    signature_entries.append(
                         {
                             "base_version": delta.base_version,
-                            "path": str(Path("delta") / signature_target.name),
+                            "path": (Path("delta") / signature_target.name).as_posix(),
                         }
                     )
 
@@ -592,7 +617,7 @@ class UpdatePackageBuilder:
                 package_path=payload_path,
                 manifest_path=manifest_path,
                 signature_path=signature_path,
-                artifacts=[artifact["path"] for artifact in artifacts],
+                artifacts=[cast(str, artifact["path"]) for artifact in artifacts],
             )
         ]
 
@@ -708,18 +733,19 @@ def _load_manifest(path: Path) -> Mapping[str, object]:
         manifest_path = path / "manifest.json"
         if not manifest_path.exists():
             raise FileNotFoundError(manifest_path)
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        return cast(Mapping[str, object], json.loads(manifest_path.read_text(encoding="utf-8")))
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as archive:
             with archive.open("manifest.json") as handle:
-                return json.loads(handle.read().decode("utf-8"))
+                return cast(Mapping[str, object], json.loads(handle.read().decode("utf-8")))
     if path.suffixes[-2:] == [".tar", ".gz"]:
         with tarfile.open(path, mode="r:gz") as archive:
             member = archive.getmember("manifest.json")
-            with archive.extractfile(member) as handle:  # type: ignore[arg-type]
-                if handle is None:
-                    raise FileNotFoundError("manifest.json not found in archive")
-                return json.loads(handle.read().decode("utf-8"))
+            member_file = archive.extractfile(member)
+            if member_file is None:
+                raise FileNotFoundError("manifest.json not found in archive")
+            with member_file:
+                return cast(Mapping[str, object], json.loads(member_file.read().decode("utf-8")))
     raise ValueError(f"Unsupported manifest container: {path}")
 
 
@@ -842,11 +868,7 @@ class NotarizationService:
         self._team_id = team_id
         self._staple = staple
         self._dry_run = dry_run
-        self._log_path = (
-            log_path.expanduser()
-            if isinstance(log_path, Path)
-            else (Path(log_path).expanduser() if log_path else None)
-        )
+        self._log_path = Path(log_path).expanduser() if log_path is not None else None
         self._timeout = timeout_seconds
 
     def notarize(self, context: PackagingContext) -> NotarizationResult:
@@ -947,7 +969,7 @@ class NotarizationService:
         try:
             ticket_path.write_text(result.stdout, encoding="utf-8")
         except OSError:
-            ticket_path = None
+            return True, None
         return True, ticket_path
 
 
@@ -1232,7 +1254,7 @@ def _get_int(mapping: Mapping[str, object], key: str) -> int | None:
     value = mapping.get(key)
     if value in (None, ""):
         return None
-    return int(value)
+    return int(cast(str | SupportsInt | SupportsIndex, value))
 
 
 def _get_bool(mapping: Mapping[str, object], key: str, default: bool = False) -> bool:

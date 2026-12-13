@@ -1,22 +1,48 @@
+import asyncio
+import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
-from typing import Mapping, Sequence
+from threading import Event
+from typing import Iterator, Mapping, Sequence
 
 import pytest
 import yaml
+from nacl.signing import SigningKey
 
 from bot_core.alerts import AlertSeverity, get_alert_dispatcher
 from bot_core.exchanges.base import Environment, ExchangeAdapter, ExchangeCredentials
+from bot_core.runtime import bootstrap as runtime_bootstrap
 from bot_core.runtime.bootstrap import bootstrap_environment
 from bot_core.security import SecretManager, SecretStorage
+from bot_core.security.capabilities import LicenseCapabilities, build_capabilities_from_payload
+from bot_core.security.fingerprint import SecuritySignals
+from bot_core.security.guards import (
+    CapabilityGuard,
+    LicenseCapabilityError,
+    get_capability_guard,
+    install_capability_guard,
+    reset_capability_guard,
+)
+from bot_core.security.license_service import (
+    LicenseBundleError,
+    LicenseRollbackDetectedError,
+    LicenseService,
+    LicenseStateTamperedError,
+)
 from bot_core.security.signing import build_hmac_signature
 
+from scripts import manage_license
 from tests._exchange_adapter_helpers import StubExchangeAdapter
 
 
 LICENSE_KEY = bytes.fromhex("7d" * 32)
 FINGERPRINT_KEY = bytes.fromhex("4c" * 32)
 REVOCATION_KEY = bytes.fromhex("3a" * 32)
+OFFLINE_PATH_ENV = "BOT_CORE_LICENSE_PATH"
+OFFLINE_KEY_ENV = "BOT_CORE_LICENSE_PUBLIC_KEY"
 
 
 class _MemorySecretStorage(SecretStorage):
@@ -143,7 +169,9 @@ def _build_signed_license(
     }
 
 
-def _write_core_config(tmp_path: Path, *, license_paths: Mapping[str, object]) -> Path:
+def _write_core_config(
+    tmp_path: Path, *, license_paths: Mapping[str, object], metrics_enabled: bool = False
+) -> Path:
     config = {
         "risk_profiles": {
             "balanced": {
@@ -171,6 +199,8 @@ def _write_core_config(tmp_path: Path, *, license_paths: Mapping[str, object]) -
         "permission_profiles": {},
         "license": dict(license_paths),
     }
+    if metrics_enabled:
+        config["runtime"] = {"metrics_service": {"enabled": True}}
     config_path = tmp_path / "core.yaml"
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return config_path
@@ -223,18 +253,21 @@ def _bootstrap(tmp_path: Path, *, mutate_license=None, monkeypatch=None, license
     )
 
 
-def test_bootstrap_environment_rejects_invalid_license(tmp_path: Path, monkeypatch) -> None:
-    def _corrupt_signature(path: Path) -> None:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        document["signature"]["value"] = "tampered"
-        path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+def _corrupt_oem_signature(path: Path) -> None:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["signature"]["value"] = "tampered"
+    path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
 
+
+def test_bootstrap_environment_rejects_invalid_license(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(OFFLINE_PATH_ENV, raising=False)
+    monkeypatch.delenv(OFFLINE_KEY_ENV, raising=False)
     dispatcher = get_alert_dispatcher()
     captured: list = []
     token = dispatcher.register(lambda event: captured.append(event))
     try:
         with pytest.raises(RuntimeError):
-            _bootstrap(tmp_path, mutate_license=_corrupt_signature, monkeypatch=monkeypatch)
+            _bootstrap(tmp_path, mutate_license=_corrupt_oem_signature, monkeypatch=monkeypatch)
     finally:
         dispatcher.unregister(token)
     assert captured
@@ -265,6 +298,8 @@ def test_bootstrap_environment_rejects_expired_license(tmp_path: Path, monkeypat
 
 
 def test_bootstrap_environment_accepts_valid_license(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(OFFLINE_PATH_ENV, raising=False)
+    monkeypatch.delenv(OFFLINE_KEY_ENV, raising=False)
     dispatcher = get_alert_dispatcher()
     events: list = []
     token = dispatcher.register(lambda event: events.append(event))
@@ -284,6 +319,7 @@ def test_bootstrap_environment_accepts_valid_license(tmp_path: Path, monkeypatch
     assert context.license_validation.revocation_checked is False
     assert context.license_validation.revocation_reason is None
     assert context.license_validation.revocation_revoked_at is None
+    assert context.capability_guard is None
     assert any(event.severity in {AlertSeverity.INFO, AlertSeverity.WARNING} for event in events)
 
 
@@ -436,16 +472,463 @@ def test_bootstrap_environment_rejects_disallowed_profile(tmp_path: Path, monkey
     )
 
 
-def test_bootstrap_environment_marks_offline_license_load_failure_in_warnings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def offline_signing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SigningKey]:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DUDZIAN_SECURITY_SKIP", raising=False)
+    monkeypatch.setattr(
+        "bot_core.security.guards.collect_security_signals",
+        lambda **_kwargs: SecuritySignals({}, ()),
+    )
+    monkeypatch.setattr("bot_core.security.hwid.HwIdProvider.read", lambda self: "abcd")
+    monkeypatch.setattr("bot_core.security.fingerprint.get_local_fingerprint", lambda: "abcd")
+    monkeypatch.setattr("bot_core.security.fingerprint._load_secret_from_keyring", lambda: None)
+    monkeypatch.setattr("bot_core.security.fingerprint._store_secret_in_keyring", lambda _: False)
+    signing_key = SigningKey.generate()
+    monkeypatch.setenv(OFFLINE_PATH_ENV, str(tmp_path / "offline.lic"))
+    monkeypatch.setenv(OFFLINE_KEY_ENV, signing_key.verify_key.encode().hex())
+    yield signing_key
+    reset_capability_guard()
+
+
+def _write_signed_offline_license(
+    path: Path,
+    signing_key: SigningKey,
+    *,
+    sequence: int = 1,
+    exchange_allowed: bool = True,
+    extra_fields: Mapping[str, object] | None = None,
 ) -> None:
-    missing_license_path = tmp_path / "missing-offline-license.json"
-    monkeypatch.setenv("BOT_CORE_LICENSE_PATH", str(missing_license_path))
-    monkeypatch.setenv("BOT_CORE_LICENSE_PUBLIC_KEY", "ab" * 32)
+    payload = json.dumps(
+        {
+            "license_id": "fixture-offline-license",
+            "hwid": "abcd",
+            "sequence": sequence,
+            "environments": ["paper"],
+            "exchanges": {"stub": exchange_allowed},
+            "modules": {"observability_ui": True},
+            **(extra_fields or {}),
+        }
+    ).encode("utf-8")
+    envelope = {
+        "payload_b64": base64.b64encode(payload).decode("ascii"),
+        "signature_b64": base64.b64encode(signing_key.sign(payload).signature).decode("ascii"),
+    }
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def _block_protected_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_runtime_init(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Bootstrap reached protected runtime initialization")
+
+    monkeypatch.setattr("bot_core.runtime.bootstrap.FileRiskRepository", unexpected_runtime_init)
+    monkeypatch.setattr(SecretManager, "load_exchange_credentials", unexpected_runtime_init)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({OFFLINE_PATH_ENV: None}, id="key-only"),
+        pytest.param({OFFLINE_KEY_ENV: None}, id="path-only"),
+        pytest.param({OFFLINE_PATH_ENV: ""}, id="empty-path"),
+        pytest.param({OFFLINE_KEY_ENV: ""}, id="empty-key"),
+        pytest.param({OFFLINE_PATH_ENV: " \t"}, id="blank-path"),
+        pytest.param({OFFLINE_KEY_ENV: " \t"}, id="blank-key"),
+        pytest.param({OFFLINE_PATH_ENV: "", OFFLINE_KEY_ENV: ""}, id="both-empty"),
+        pytest.param({OFFLINE_KEY_ENV: "not-hex"}, id="invalid-key-encoding"),
+        pytest.param({OFFLINE_KEY_ENV: "aa"}, id="invalid-key-length"),
+    ],
+)
+def test_bootstrap_rejects_invalid_offline_license_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offline_signing_key: SigningKey,
+    overrides: Mapping[str, str | None],
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    _block_protected_runtime(monkeypatch)
+    for name, value in overrides.items():
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, value)
+
+    with pytest.raises(RuntimeError):
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert get_capability_guard() is None
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing-file", "wrong-signature", "invalid-json", "expired-trial", "wrong-hwid"]
+)
+def test_bootstrap_rejects_unusable_offline_license(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey, failure: str
+) -> None:
+    license_path = tmp_path / "offline.lic"
+    if failure == "wrong-signature":
+        _write_signed_offline_license(license_path, SigningKey.generate())
+    elif failure == "invalid-json":
+        license_path.write_text("{", encoding="utf-8")
+    elif failure == "expired-trial":
+        _write_signed_offline_license(
+            license_path,
+            offline_signing_key,
+            extra_fields={"trial": {"enabled": True, "expires_at": "2001-01-01"}},
+        )
+    elif failure == "wrong-hwid":
+        _write_signed_offline_license(
+            license_path, offline_signing_key, extra_fields={"hwid": "different-fixture"}
+        )
+    _block_protected_runtime(monkeypatch)
+
+    with pytest.raises(RuntimeError):
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert get_capability_guard() is None
+
+
+@pytest.mark.parametrize("offline_overlay", [True, False], ids=["protected", "oem-only"])
+def test_bootstrap_preserves_explicit_standalone_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offline_signing_key: SigningKey,
+    offline_overlay: bool,
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    if not offline_overlay:
+        monkeypatch.delenv(OFFLINE_PATH_ENV)
+        monkeypatch.delenv(OFFLINE_KEY_ENV)
+    standalone_guard = install_capability_guard(
+        build_capabilities_from_payload({}, effective_date=date.today())
+    )
 
     context = _bootstrap(tmp_path, monkeypatch=monkeypatch)
 
-    warning_codes = [
-        getattr(warning, "code", str(warning)) for warning in context.license_validation.warnings
-    ]
-    assert "license.offline_load_failed" in warning_codes
+    assert (context.capability_guard is not None) is offline_overlay
+    assert context.capability_guard is not standalone_guard
+    assert get_capability_guard() is standalone_guard
+
+
+@pytest.mark.parametrize("overlap", ["success", "metrics-denied", "cancelled"])
+def test_overlapping_bootstraps_use_own_verified_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offline_signing_key: SigningKey,
+    overlap: str,
+) -> None:
+    license_path = tmp_path / "offline.lic"
+    _write_signed_offline_license(license_path, offline_signing_key)
+    initial_cfg = _write_core_config(
+        tmp_path, license_paths=_build_signed_license(tmp_path), metrics_enabled=True
+    )
+    pending_path = tmp_path / "pending"
+    other_path = tmp_path / "other"
+    pending_path.mkdir()
+    other_path.mkdir()
+    pending_cfg = _write_core_config(
+        pending_path, license_paths=_build_signed_license(pending_path), metrics_enabled=True
+    )
+    other_cfg = _write_core_config(
+        other_path,
+        license_paths=_build_signed_license(other_path),
+        metrics_enabled=overlap in {"metrics-denied", "cancelled"},
+    )
+    pending_at_repository = Event()
+    resume_pending = Event()
+    repository_cls = runtime_bootstrap.FileRiskRepository
+
+    def controlled_repository(path: Path):
+        if path.is_relative_to(pending_path):
+            pending_at_repository.set()
+            assert resume_pending.wait(15)
+        return repository_cls(path)
+
+    class LocalMetrics:
+        def __init__(self) -> None:
+            self.running = False
+
+        def start(self) -> None:
+            self.running = True
+
+        def stop(self) -> None:
+            self.running = False
+
+    constructed_metrics: list[LocalMetrics] = []
+
+    def metrics_factory(*_args: object, **_kwargs: object) -> LocalMetrics:
+        server = LocalMetrics()
+        constructed_metrics.append(server)
+        return server
+
+    context_cls = runtime_bootstrap.BootstrapContext
+
+    def publish_context(**kwargs):
+        if overlap == "cancelled" and len(constructed_metrics) == 2:
+            server = kwargs.get("metrics_server")
+            if server is constructed_metrics[1]:
+                raise asyncio.CancelledError
+        return context_cls(**kwargs)
+
+    def start(config_path: Path):
+        return bootstrap_environment(
+            "paper_stub",
+            config_path=config_path,
+            secret_manager=_secret_manager_with_credentials(),
+            adapter_factories={
+                "stub": lambda credentials, **_kwargs: StubExchangeAdapter(credentials)
+            },
+        )
+
+    monkeypatch.setattr(runtime_bootstrap, "FileRiskRepository", controlled_repository)
+    monkeypatch.setattr(runtime_bootstrap, "build_metrics_server_from_config", metrics_factory)
+    monkeypatch.setattr(runtime_bootstrap, "BootstrapContext", publish_context)
+    initial = start(initial_cfg)
+    initial_server = constructed_metrics[0]
+    assert initial.metrics_server is initial_server
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(start, pending_cfg)
+        try:
+            assert pending_at_repository.wait(15)
+            _write_signed_offline_license(
+                license_path,
+                offline_signing_key,
+                sequence=2,
+                extra_fields={"modules": {"observability_ui": overlap == "cancelled"}},
+            )
+            if overlap == "success":
+                other = start(other_cfg)
+                with pytest.raises(LicenseCapabilityError, match="Observability UI"):
+                    runtime_bootstrap.UiTelemetryAlertSink(
+                        other.alert_router, capability_guard=other.capability_guard
+                    )
+                assert constructed_metrics == [initial_server]
+            elif overlap == "metrics-denied":
+                with pytest.raises(LicenseCapabilityError, match="Observability UI"):
+                    start(other_cfg)
+                assert constructed_metrics == [initial_server]
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    start(other_cfg)
+                assert not constructed_metrics[1].running
+
+            assert initial_server.running
+
+            runtime_bootstrap.UiTelemetryAlertSink(
+                initial.alert_router, capability_guard=initial.capability_guard
+            )
+        finally:
+            resume_pending.set()
+        admitted = pending.result(timeout=15)
+
+    assert admitted.capability_guard is not initial.capability_guard
+    assert admitted.metrics_server is constructed_metrics[-1]
+    assert admitted.metrics_server.running
+    admitted.close()
+    assert not admitted.metrics_server.running
+    assert initial_server.running
+    initial.close()
+    assert not initial_server.running
+
+
+def test_bootstrap_refuses_offline_license_verifier_failure_without_logging_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offline_signing_key: SigningKey,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    _block_protected_runtime(monkeypatch)
+    detail = "synthetic-private-verifier-detail"
+
+    def broken_verifier(*_args: object, **_kwargs: object) -> None:
+        raise OSError(detail)
+
+    monkeypatch.setattr(LicenseService, "load_from_file", broken_verifier)
+
+    with pytest.raises(RuntimeError) as captured:
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert detail not in str(captured.value)
+    assert detail not in caplog.text
+    assert get_capability_guard() is None
+
+
+@pytest.mark.parametrize("failure", ["missing", "invalid-type", "different-capabilities", "raises"])
+def test_bootstrap_refuses_incomplete_offline_license_guard_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey, failure: str
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    _block_protected_runtime(monkeypatch)
+
+    def incomplete_build(capabilities: LicenseCapabilities) -> object:
+        if failure == "missing":
+            return None
+        if failure == "invalid-type":
+            return capabilities
+        if failure == "different-capabilities":
+            return CapabilityGuard(replace(capabilities, exchanges={"stub": False}))
+        raise OSError("synthetic guard construction failure")
+
+    monkeypatch.setattr("bot_core.runtime.bootstrap.build_capability_guard", incomplete_build)
+
+    with pytest.raises(RuntimeError):
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert get_capability_guard() is None
+
+
+def test_bootstrap_preserves_existing_context_after_early_config_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    initial = _bootstrap(tmp_path, monkeypatch=monkeypatch)
+    assert initial.capability_guard is not None
+    initial_guard = initial.capability_guard
+    invalid_config = tmp_path / "invalid.yaml"
+    invalid_config.write_text("environments: [", encoding="utf-8")
+
+    with monkeypatch.context() as denied_attempt:
+        _block_protected_runtime(denied_attempt)
+        with pytest.raises(yaml.YAMLError):
+            bootstrap_environment(
+                "paper_stub",
+                config_path=invalid_config,
+                secret_manager=_secret_manager_with_credentials(),
+            )
+
+    assert get_capability_guard() is None
+    assert initial.capability_guard is initial_guard
+    initial_guard.require_exchange("stub")
+    monkeypatch.delenv(OFFLINE_PATH_ENV)
+    monkeypatch.delenv(OFFLINE_KEY_ENV)
+    retry = _bootstrap(tmp_path, monkeypatch=monkeypatch)
+    assert retry.license_validation.is_valid
+    assert retry.capability_guard is None
+    assert retry.license_capabilities is None
+    assert get_capability_guard() is None
+
+
+def test_bootstrap_offline_license_does_not_bypass_configured_oem_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    _block_protected_runtime(monkeypatch)
+    dispatcher = get_alert_dispatcher()
+    diagnostics: list = []
+    token = dispatcher.register(diagnostics.append)
+    try:
+        with pytest.raises(RuntimeError):
+            _bootstrap(tmp_path, mutate_license=_corrupt_oem_signature, monkeypatch=monkeypatch)
+    finally:
+        dispatcher.unregister(token)
+
+    assert any(event.severity == AlertSeverity.CRITICAL for event in diagnostics)
+    assert get_capability_guard() is None
+
+
+def test_bootstrap_preserves_permitted_oem_warning_with_verified_offline_license_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    context = _bootstrap(
+        tmp_path,
+        monkeypatch=monkeypatch,
+        license_settings={"revocation_list_path": str(tmp_path / "optional-revocations.json")},
+    )
+
+    assert context.license_validation.is_valid
+    assert any(
+        warning.code == "license.revocation.file_missing"
+        for warning in context.license_validation.warnings
+    )
+    assert context.capability_guard is not None
+    assert get_capability_guard() is None
+    assert context.capability_guard is context.license_validation.capability_guard
+    assert context.capability_guard.capabilities is context.license_capabilities
+    assert (tmp_path / "logs/security_admin.log").is_file()
+
+
+def test_bootstrap_aborts_on_offline_license_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey
+) -> None:
+    license_path = tmp_path / "offline.lic"
+    _write_signed_offline_license(license_path, offline_signing_key, sequence=2)
+    initial = _bootstrap(tmp_path, monkeypatch=monkeypatch)
+    assert initial.license_validation.is_valid
+    assert initial.capability_guard is not None
+    assert get_capability_guard() is None
+    status_path = tmp_path / "var/security/license_status.json"
+    accepted_status = status_path.read_bytes()
+
+    _write_signed_offline_license(license_path, offline_signing_key, sequence=1)
+    _block_protected_runtime(monkeypatch)
+    with pytest.raises(LicenseRollbackDetectedError, match="rollback"):
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert status_path.read_bytes() == accepted_status
+    assert get_capability_guard() is None
+
+
+def test_bootstrap_enforces_exchange_capabilities_from_verified_offline_license(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey
+) -> None:
+    _write_signed_offline_license(
+        tmp_path / "offline.lic", offline_signing_key, sequence=1, exchange_allowed=False
+    )
+
+    with pytest.raises(LicenseCapabilityError) as captured:
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert captured.value.capability == "stub"
+    assert get_capability_guard() is None
+
+
+@pytest.mark.parametrize("failure", ["trial-date", "status"])
+def test_bootstrap_refuses_unverifiable_offline_policy_before_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline_signing_key: SigningKey, failure: str
+) -> None:
+    license_path = tmp_path / "offline.lic"
+    _write_signed_offline_license(license_path, offline_signing_key)
+    initial = _bootstrap(tmp_path, monkeypatch=monkeypatch)
+    assert initial.capability_guard is not None
+    status_path = tmp_path / "var/security/license_status.json"
+    error: type[RuntimeError]
+    if failure == "trial-date":
+        _write_signed_offline_license(
+            license_path,
+            offline_signing_key,
+            sequence=2,
+            extra_fields={"trial": {"enabled": True, "expires_at": None}},
+        )
+        error = LicenseBundleError
+    else:
+        status_path.write_text("[]", encoding="utf-8")
+        error = LicenseStateTamperedError
+    previous_status = status_path.read_bytes()
+    _block_protected_runtime(monkeypatch)
+
+    with pytest.raises(error):
+        _bootstrap(tmp_path, monkeypatch=monkeypatch)
+
+    assert status_path.read_bytes() == previous_status
+    initial.capability_guard.require_exchange("stub")
+
+
+def test_offline_license_audit_remains_available_with_partial_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offline_signing_key: SigningKey,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_signed_offline_license(tmp_path / "offline.lic", offline_signing_key)
+    initial = _bootstrap(tmp_path, monkeypatch=monkeypatch)
+    assert initial.capability_guard is not None
+    assert get_capability_guard() is None
+    monkeypatch.delenv(OFFLINE_KEY_ENV)
+    _block_protected_runtime(monkeypatch)
+
+    assert manage_license.main(["audit"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["license_id"] == "fixture-offline-license"
+    assert get_capability_guard() is None
