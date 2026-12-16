@@ -313,7 +313,6 @@ def test_cloud_cli_smoke_ready_does_not_import_bot_core_cloud(tmp_path: Path) ->
 
 @pytest.mark.integration
 @pytest.mark.requires_trading_stubs
-@pytest.mark.skipif(os.name == "nt", reason="Pełne uruchomienie jest niestabilne na Windows CI")
 def test_cloud_cli_serves_core_services(tmp_path: Path) -> None:
     data = _invoke_cloud_cli(tmp_path, ci_smoke=False, expect_mode="active")
     assert data["event"] == "ready"

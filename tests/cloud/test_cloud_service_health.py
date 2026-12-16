@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
@@ -356,3 +357,38 @@ def test_cloud_auth_servicer_propagates_cloud_metadata() -> None:
         ("x-bot-cloud-health", "0"),
         ("x-bot-cloud-last-error", "boom"),
     ]
+
+
+def test_runtime_export_and_refresh_only_after_removal(_runtime_context, tmp_path):
+    repo = Mock(spec_set=PresetRepository)
+    document = Mock(spec=PresetDocument)
+    repo.export_preset.return_value = (document, b"verified")
+    repo.load_all.return_value = ()
+    _runtime_context.marketplace_repository = repo
+    assert _runtime_context.export_marketplace_preset("demo") == (document, b"verified")
+    repo.remove.return_value = False
+    assert not _runtime_context.remove_marketplace_preset("demo")
+    repo.load_all.assert_not_called()
+    repo.remove.return_value = True
+    assert _runtime_context.remove_marketplace_preset("demo")
+    repo.load_all.assert_called_once()
+    _runtime_context.strategy_presets_dir = tmp_path / "presets"
+    assert _runtime_context.list_strategy_presets() == []
+    for supplied, expected in [({"version": 1}, {"version": 1}), ("invalid", {})]:
+        saved = _runtime_context.save_strategy_preset(
+            {"blocks": [{"type": "demo"}], "metadata": supplied}
+        )
+        assert json.loads(Path(saved["path"]).read_text(encoding="utf-8"))["metadata"] == expected
+        loaded = _runtime_context.load_strategy_preset({"path": saved["path"]})
+        assert loaded["metadata"] == expected and loaded["path"] == saved["path"]
+
+
+def test_runtime_rejects_malformed_exporter_url(_runtime_context):
+    exporter = SimpleNamespace(metrics_url=None)
+    _runtime_context.prometheus_exporter = exporter
+    assert _runtime_context.metrics_endpoint is None
+    exporter.metrics_url = "http://127.0.0.1:9100"
+    assert _runtime_context.metrics_endpoint == exporter.metrics_url
+    exporter.metrics_url = 123
+    with pytest.raises(TypeError, match="Metrics endpoint"):
+        _ = _runtime_context.metrics_endpoint

@@ -71,3 +71,80 @@ def test_context_manager_releases_bootstrap_when_start_fails(tmp_path: Path) -> 
     with pytest.raises(RuntimeError, match="start failed"), context:
         pytest.fail("context published after failed start")
     assert calls == ["stop", "close"]
+
+
+@pytest.mark.parametrize(
+    "stop_at", ["export", "publish", "fallback", "publisher", "configure", "trader", None]
+)
+def test_cancelled_start_never_confirms_trading(tmp_path, stop_at):
+    calls = []
+    context = _make_context(tmp_path, calls)
+    gate = server.StartupGate()
+    context.bind_start_cancellation(gate)
+
+    def visit(step):
+        calls.append(step)
+        if step == stop_at:
+            gate.cancel()
+
+    def append(state, *, metadata):
+        assert metadata == {"source": "fallback"}
+        assert state.portfolio_value == 0 and state.HasField("generated_at")
+        visit("fallback")
+
+    context.prometheus_exporter = SimpleNamespace(start=lambda: visit("export"))
+    context.risk_publisher = SimpleNamespace(
+        publish_once=lambda: visit("publish"), start=lambda: visit("publisher")
+    )
+    context.risk_store = SimpleNamespace(append=append)
+    context.auto_trader = SimpleNamespace(
+        configure_controller_runner=lambda runner: visit("configure"),
+        start=lambda: visit("trader"),
+        confirm_auto_trade=lambda enabled: visit("confirm" if enabled else "disable"),
+    )
+    context.start()
+    sequence = ["export", "publish", "fallback", "publisher", "configure", "trader", "confirm"]
+    assert calls == (sequence if stop_at is None else sequence[: sequence.index(stop_at) + 1])
+
+
+@pytest.mark.parametrize("failure", ["publish_once", "start", "configure_controller_runner", None])
+def test_startup_cancellation_is_not_an_ordinary_publisher_error(tmp_path, failure):
+    from unittest.mock import Mock
+
+    context = _make_context(tmp_path, [])
+    context.risk_publisher = Mock()
+    context.risk_publisher.publish_once.return_value = (object(),)
+    context.risk_store = Mock()
+    context.auto_trader = Mock()
+    if failure:
+        owner = (
+            context.auto_trader
+            if failure == "configure_controller_runner"
+            else context.risk_publisher
+        )
+        getattr(owner, failure).side_effect = server.StartupCancelled
+    context.start()
+    context.risk_store.append.assert_not_called()
+    if failure:
+        context.auto_trader.start.assert_not_called()
+        context.auto_trader.confirm_auto_trade.assert_not_called()
+    else:
+        context.auto_trader.confirm_auto_trade.assert_called_once_with(True)
+
+
+def test_builder_transfers_ownership_and_exit_propagates(tmp_path, monkeypatch):
+    calls = []
+    context = _make_context(tmp_path, calls)
+    context.auto_trader.confirm_auto_trade = lambda enabled: calls.append("confirm")
+
+    def build(*, attempt, **kwargs):
+        attempt.callback(calls.append, "rollback")
+        return context
+
+    monkeypatch.setattr(server, "_build_local_runtime_context", build)
+    with pytest.raises(ValueError, match="body"), server.build_local_runtime_context() as owned:
+        assert owned is context
+        owned.start()
+        assert calls == ["start", "confirm"]
+        raise ValueError("body")
+    assert calls == ["start", "confirm", "stop", "close"]

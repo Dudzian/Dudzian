@@ -23,7 +23,6 @@ from scripts import update_package
 from tests.update.protected_fixture import write_test_key
 
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="Synthetic fixtures use POSIX file modes")
 _KEY = b"synthetic-qt-update-key"
 _WRONG = b"synthetic-different-key"
 _DEVICE = "synthetic-device-binding"
@@ -192,6 +191,7 @@ def test_qt_refuses_invalid_key_format_before_publication(tmp_path: Path, materi
 @pytest.mark.parametrize(
     "condition", ["missing", "open-mode", "link", "hardlink", "untrusted-parent"]
 )
+@pytest.mark.skipif(os.name == "nt", reason="Synthetic fixtures use POSIX file modes")
 def test_qt_requires_protected_key_file(tmp_path: Path, condition: str) -> None:
     package = _package(tmp_path / "packages/demo-1")
     key = tmp_path / "key"

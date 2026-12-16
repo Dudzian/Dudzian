@@ -167,8 +167,10 @@ jobs:
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
           R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
           test "$(git show -s --format=%P "$R3")" = "$BASE"
-          test "$(git show -s --format=%P HEAD)" = "$R3"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
@@ -394,6 +396,7 @@ jobs:
           tests/update/test_offline_update_flow.py
           tests/update/test_offline_updater.py
           tests/update/test_package_import_replacement.py
+          tests/update/test_probe_contracts.py
           tests/update/test_publication_outcomes.py
           tests/update/test_qt_offline_update.py
           tests/update/test_release_installation_receipts.py
@@ -451,6 +454,11 @@ jobs:
                     "FingerprintError", "PermissionError", "FileNotFoundError",
                     "TimeoutError", "Empty", "KeyError", "ValueError", "OSError"}
           stages = {function: code for code, function in (
+              ("KEY_READ", "_check_key_read"),
+              ("PACKAGE_BUILD", "_run_build"),
+              ("PACKAGE_BUILD", "_assert_build"),
+              ("PACKAGE_MANIFEST", "_check_signed_package"),
+              ("PACKAGE_VERIFY", "_check_verification"),
               ("FIXTURE_DACL", "_restrict_to_process_user"),
               ("NTFS_ACL", "_qualify_acl"),
               ("NTFS_VOLUME", "_qualify_volume"),
@@ -477,6 +485,14 @@ jobs:
               ("CLOCK", "_store_effective_date"),
           )}
 
+          acl_codes = {
+              "NTFS_ACL_" + kind + "_" + reason
+              for kind in ("FILE", "PARENT", "ANCESTOR", "UNKNOWN")
+              for reason in ("QUERY", "NO_OWNER", "NULL_DACL", "OWNER",
+                             "INHERITED_UNSUPPORTED", "EXPLICIT_UNSUPPORTED",
+                             "INHERITED_MUTATION", "EXPLICIT_MUTATION")
+          }
+
           def diagnostic(exc):
               name = type(exc).__name__
               stage = "TEST"
@@ -487,6 +503,12 @@ jobs:
                   while frame:
                       stage = stages.get(frame.tb_frame.f_code.co_name, stage)
                       frame = frame.tb_next
+                  if stage == "NTFS_ACL":
+                      from tests.update.windows_contracts import acl_code
+                      detail = acl_code(exc)
+                      if detail in acl_codes:
+                          stage = detail
+                          break
                   exc = exc.__cause__ or exc.__context__
               return [name if name in errors else "OTHER", stage]
 
@@ -573,7 +595,7 @@ jobs:
                         for p, status in phases if status == "failed"}
               require(failures.keys() <= failed)
               require(all(isinstance(pair, list) and len(pair) == 2 and
-                          pair[0] in errors | {"OTHER"} and pair[1] in {*stages.values(), "TEST"}
+                          pair[0] in errors | {"OTHER"} and pair[1] in {*stages.values(), *acl_codes, "TEST"}
                           for pair in failures.values()))
               names = {digest(n): n for n in items}
               counts = Counter()
@@ -650,7 +672,7 @@ jobs:
                   # Reviewed Linux collection. Order may vary, membership may not.
                   expected_ids = {
                       "ccxt": "ee92dd694a07fdda384de5f7ba08f3850af143d75e995657a253bcba43d9083e",
-                      "main": "f87823c4794e263c25b9dd548de902af569bdb2aede61df1620c26e66c7354ab",
+                      "main": "e9cfd943bcc5eba2ab97cf6fcc09dda09fc035c7fa77ef07732ff4379de40bd0",
                       "router": "2bd825c6b31ccefbd6d768216d15b3594dcbe0485f97a4d8be81f79fbb01ed23",
                       "utc": "3cee0582d6c88152776324091c62526d5425efa0ca3d6e383099eacf519ef254",
                       "warsaw": "3cee0582d6c88152776324091c62526d5425efa0ca3d6e383099eacf519ef254"
@@ -667,7 +689,7 @@ jobs:
               output = root / "safe3280"
               output.mkdir()
               modules = (root / "security3280.txt").read_text().splitlines()
-              require(len(modules) == len(set(modules)) == 135 and all(Path(m).is_file() for m in modules))
+              require(len(modules) == len(set(modules)) == 136 and all(Path(m).is_file() for m in modules))
               windows = os.environ["RUNNER_OS"] == "Windows"
               require((sys.platform == "win32" and sys.maxsize > 2**32) if windows else sys.platform == "linux")
               if windows:
@@ -684,7 +706,9 @@ jobs:
               bad = False
               for scope, paths in groups.items():
                   try:
-                      with tempfile.TemporaryDirectory(dir=root) as folder:
+                      # Use the account temp hierarchy on NT, as in the broad Windows job.
+                      # Keep each group isolated and leave all inherited ACLs untouched.
+                      with tempfile.TemporaryDirectory(dir=None if windows else root) as folder:
                           tmp = Path(folder)
                           (tmp / "paths").write_text(json.dumps(paths))
                           codes = []
@@ -718,7 +742,13 @@ jobs:
           TZ: UTC
           PYTHONUTF8: '1'
         shell: bash
-        run: python -X utf8 -I "$RUNNER_TEMP/watch3280.py"
+        run: |
+          status=0
+          python -X utf8 -I "$RUNNER_TEMP/watch3280.py" || status=1
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -X utf8 -m tests.update.windows_contracts || status=1
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -751,8 +781,10 @@ jobs:
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
           R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
           test "$(git show -s --format=%P "$R3")" = "$BASE"
-          test "$(git show -s --format=%P HEAD)" = "$R3"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
@@ -768,8 +800,8 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/quality/check_security_3280_changed_types.py 1bf0da2bf74c0b8fbde7e5af2c751667ae924683 | tee "$RUNNER_TEMP/types.txt"
-          grep -Fx 'Changed Python modules remaining in HEAD: 165' "$RUNNER_TEMP/types.txt"
-          for n in 440 164 1; do
+          grep -Fx 'Changed Python modules remaining in HEAD: 169' "$RUNNER_TEMP/types.txt"
+          for n in 440 168 1; do
             test "$(grep -Ec "^Success: no issues found in $n source files?$" "$RUNNER_TEMP/types.txt")" -eq 2
           done
 
@@ -795,8 +827,10 @@ jobs:
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
           R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
           test "$(git show -s --format=%P "$R3")" = "$BASE"
-          test "$(git show -s --format=%P HEAD)" = "$R3"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -851,8 +885,10 @@ jobs:
           test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
           R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
           test "$(git show -s --format=%P "$R3")" = "$BASE"
-          test "$(git show -s --format=%P HEAD)" = "$R3"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$SOURCE")"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:

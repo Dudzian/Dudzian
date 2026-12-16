@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -18,8 +20,12 @@ from bot_core.security.update_bundle_utils import (
     describe_update_directory,
     hash_file,
 )
-from core.update.archive_boundary import differential_base_reference
-from core.update.publication import require_disjoint
+from core.update.archive_boundary import (
+    MAX_METADATA_READ,
+    differential_base_reference,
+    portable_path,
+)
+from core.update.publication import require_disjoint, staged_member
 from core.update.trusted_key import read_trusted_hmac_key
 from scripts._offline_update_cli import OfflineUpdateParser
 
@@ -36,6 +42,28 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
         key = read_trusted_hmac_key(args.key_file)
     if key is not None and args.diff:
         differential_base_reference(args.base_id or "")
+    # Use the same byte budget as verify and the offline Qt installer.
+    inventory: tuple[str, bytes] | None = None
+    if args.integrity_manifest:
+        source = Path(args.integrity_manifest).expanduser()
+        name = portable_path(source.name).name
+        reserved = {"manifest.json", "manifest.sig", Path(args.payload).name.casefold()}
+        if args.diff:
+            reserved.add(Path(args.diff).name.casefold())
+        if name.casefold() in reserved:
+            raise ValueError("Niejednoznaczna nazwa manifestu integralności")
+        if not source.is_file():
+            raise ValueError("Wymagany plik manifestu integralności")
+        with source.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            content = stream.read(MAX_METADATA_READ + 1)
+            if (
+                len(content) > MAX_METADATA_READ
+                or len(content) != size
+                or os.fstat(stream.fileno()).st_size != size
+            ):
+                raise ValueError("Nieprawidłowy rozmiar manifestu integralności")
+        inventory = name, content
     output_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: dict[str, Any] = {
@@ -79,15 +107,17 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
             entry["base_id"] = args.base_id
         manifest["artifacts"].append(entry)
 
-    if args.integrity_manifest:
-        integrity_source = Path(args.integrity_manifest).expanduser()
-        if not integrity_source.exists():
-            raise FileNotFoundError(integrity_source)
-        integrity_target = output_dir / integrity_source.name
-        shutil.copy2(integrity_source, integrity_target)
+    if inventory is not None:
+        name, content = inventory
+        target = staged_member(output_dir, portable_path(name))
+        with tempfile.TemporaryDirectory(dir=output_dir) as staging:
+            snapshot = Path(staging) / name
+            if snapshot.write_bytes(content) != len(content):
+                raise OSError("Niepełny zapis manifestu integralności")
+            snapshot.replace(target)
         manifest["integrity_manifest"] = {
-            "path": integrity_target.name,
-            "sha256": hash_file(integrity_target, "sha256"),
+            "path": name,
+            "sha256": hashlib.sha256(content).hexdigest(),
         }
 
     if args.metadata:
@@ -139,6 +169,22 @@ def verify_package(args: argparse.Namespace) -> int:
             }
             print(json.dumps(payload, ensure_ascii=False))
             return 2
+
+        # Bind the companion inventory to the descriptor in the verified manifest.
+        if "integrity_manifest" in (result.manifest.raw_payload or {}):
+            integrity = result.manifest.integrity_manifest or {}
+            name = integrity.get("path")
+            expected = integrity.get("sha256")
+            if not isinstance(name, str) or not isinstance(expected, str):
+                raise ValueError("Nieprawidłowy opis manifestu integralności")
+            member = staged_member(package_dir, portable_path(name))
+            with member.open("rb") as stream:
+                content = stream.read(MAX_METADATA_READ + 1)
+            if (
+                len(content) > MAX_METADATA_READ
+                or hashlib.sha256(content).hexdigest() != expected.lower()
+            ):
+                raise ValueError("Nieprawidłowy manifest integralności")
 
     payload = {
         "status": "ok",

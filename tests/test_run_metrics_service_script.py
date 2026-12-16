@@ -38,7 +38,7 @@ from tests._metrics_service_helpers import (
 )
 
 
-pytestmark = [pytest.mark.requires_trading_stubs, pytest.mark.unstable_windows]
+pytestmark = pytest.mark.requires_trading_stubs
 
 
 def _is_configuration_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
@@ -560,6 +560,8 @@ def test_metrics_cli_tls_rotation_preserves_client_auth(
     assert sources["tls_client_ca"] == ("env" if override_ca else "core_config")
 
 
+# This existing exclusion is limited to the POSIX mode-bit assertion.
+@pytest.mark.unstable_windows
 def test_tls_key_permissions_warning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
 ) -> None:
@@ -690,6 +692,8 @@ def test_metrics_service_print_risk_profiles(capsys: pytest.CaptureFixture[str])
     assert "conservative" in payload["risk_profiles"]
 
 
+# This existing exclusion is limited to the POSIX mode-bit assertion.
+@pytest.mark.unstable_windows
 def test_metrics_service_fail_on_security_warnings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

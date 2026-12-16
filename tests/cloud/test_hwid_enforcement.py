@@ -15,7 +15,6 @@ from bot_core.security.fingerprint import sign_license_payload
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.requires_trading_stubs,
-    pytest.mark.unstable_windows,
 ]
 
 

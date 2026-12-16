@@ -150,3 +150,76 @@ def test_local_gateway_refuses_history_limit_on_stream(
         gateway.dispatch("market_data.stream_ohlcv", {"limit": 1})
 
     assert calls == []
+
+
+def test_local_history_forwards_exact_window_and_limit(local_runtime_context):
+    context, calls = local_runtime_context
+    gateway = LocalRuntimeGateway(context)
+    result = gateway.dispatch(
+        "market_data.get_ohlcv_history",
+        {
+            "symbol": "SYNTHETIC/TEST",
+            "granularity": "PT5M",
+            "limit": 1,
+            "start_ms": 1001,
+            "end_ms": 60007,
+        },
+    )
+    (request,) = calls
+    assert (request.interval, request.limit, request.start, request.end) == ("5m", 1, 1001, 60007)
+    assert len(result["candles"]) == 1 and result["has_more"] is False
+    with pytest.raises(ValueError):
+        gateway.dispatch("market_data.get_ohlcv_history", {"limit": "invalid"})
+    assert len(calls) == 1
+    default = gateway.dispatch("market_data.get_ohlcv_history", {})
+    assert calls[-1].limit == 250 and calls[-1].end - calls[-1].start == 250 * 60_000
+    stream = gateway.dispatch("market_data.stream_ohlcv", {})
+    assert stream["snapshot"] == stream["updates"] == default["candles"]
+
+
+def test_secure_bind_failure_and_cancel_before_start(local_runtime_context, monkeypatch):
+    from unittest.mock import Mock
+    from bot_core.runtime.startup import StartupCancelled, StartupGate
+
+    context, _ = local_runtime_context
+    listener = Mock()
+    monkeypatch.setattr(grpc, "server", lambda *args, **kwargs: listener)
+    credentials = object()
+    listener.add_secure_port.return_value = 0
+    with pytest.raises(RuntimeError, match="zbindować"):
+        LocalRuntimeServer(context, server_credentials=credentials)
+    listener.add_secure_port.assert_called_once_with("127.0.0.1:0", credentials)
+    listener.add_insecure_port.assert_not_called()
+    listener.add_secure_port.return_value = 50001
+    server = LocalRuntimeServer(context, server_credentials=credentials)
+    gate = StartupGate()
+    server.bind_start_cancellation(gate)
+    gate.cancel()
+    with pytest.raises(StartupCancelled):
+        server.start()
+    listener.start.assert_not_called()
+
+
+def test_runtime_decision_timestamps_require_datetimes():
+    from google.protobuf.timestamp_pb2 import Timestamp
+    from bot_core.api.server import _RuntimeServicer
+
+    filters = SimpleNamespace(since=Timestamp(seconds=1), until=Timestamp(seconds=2))
+    assert _RuntimeServicer._filters_to_mapping(filters) == {
+        "since": "1970-01-01T00:00:01Z",
+        "until": "1970-01-01T00:00:02Z",
+    }
+    filters.since = SimpleNamespace(seconds=1, nanos=0, ToDatetime=lambda: "invalid")
+    with pytest.raises(TypeError, match="datetime"):
+        _RuntimeServicer._filters_to_mapping(filters)
+
+
+def test_decision_normalization_and_empty_router_state(monkeypatch):
+    from bot_core.api import server
+
+    router = server.DefaultAlertRouterStub()
+    assert router.health_snapshot() == {}
+    monkeypatch.setattr(server, "normalize_decision_journal_entry", lambda value: value)
+    assert server._normalize_decision_record({"event": "refused"}) == {"event": "refused"}
+    with pytest.raises(TypeError, match="mapping"):
+        server._normalize_decision_record(["invalid"])
