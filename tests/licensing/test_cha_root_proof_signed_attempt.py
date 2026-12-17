@@ -427,6 +427,9 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
     Genuine PostgreSQL public/private binding runs in the separate Linux suite.
     Spawned signers receive only public identities, never private seeds.
     """
+    from tests.update.winvault_gate import authorize
+
+    authorize("winvault-cha")
     import keyring
     from bot_core.security.keyring_storage import KeyringSecretStorage
 

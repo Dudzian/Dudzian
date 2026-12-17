@@ -175,8 +175,11 @@ jobs:
           test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
           test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
           test "$(git show -s --format=%P "$R7")" = "$R4"
-          test "$(git show -s --format=%P HEAD)" = "$R7"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$SOURCE")"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          test "$(git show -s --format=%P HEAD)" = "$R8"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -758,6 +761,9 @@ jobs:
         shell: bash
         run: |
           status=0
+          if [ "$RUNNER_OS" = Windows ]; then
+            export PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring
+          fi
           python -X utf8 -I "$RUNNER_TEMP/watch3280.py" || status=1
           if [ "$RUNNER_OS" = Windows ]; then
             python -X utf8 -m tests.update.windows_contracts || status=1
@@ -803,8 +809,11 @@ jobs:
           test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
           test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
           test "$(git show -s --format=%P "$R7")" = "$R4"
-          test "$(git show -s --format=%P HEAD)" = "$R7"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$SOURCE")"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          test "$(git show -s --format=%P HEAD)" = "$R8"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -821,6 +830,9 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/quality/check_security_3280_changed_types.py 1bf0da2bf74c0b8fbde7e5af2c751667ae924683 | tee "$RUNNER_TEMP/types.txt"
+
+      - name: Require portable isolation and refusal controls
+        run: python -m pytest -q tests/scripts/test_winvault_workflow.py
 
   npm-audits:
     if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
@@ -852,8 +864,11 @@ jobs:
           test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
           test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
           test "$(git show -s --format=%P "$R7")" = "$R4"
-          test "$(git show -s --format=%P HEAD)" = "$R7"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$SOURCE")"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          test "$(git show -s --format=%P HEAD)" = "$R8"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -917,8 +932,11 @@ jobs:
           test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
           test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
           test "$(git show -s --format=%P "$R7")" = "$R4"
-          test "$(git show -s --format=%P HEAD)" = "$R7"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$SOURCE")"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          test "$(git show -s --format=%P HEAD)" = "$R8"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -982,3 +1000,121 @@ jobs:
             ${{ runner.temp }}/installed.json
           if-no-files-found: error
           retention-days: 3
+
+  winvault:
+    if: github.event.pull_request.number == 3306 || github.head_ref == 'security-3280-final-integration'
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    timeout-minutes: 18
+    steps:
+      - name: Require disposable hosted Windows before checkout
+        id: boundary
+        shell: bash
+        env:
+          HOSTING: ${{ runner.environment }}
+          SYSTEM: ${{ runner.os }}
+          ARCH: ${{ runner.arch }}
+          JOB: ${{ github.job }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          test "$HOSTING" = github-hosted
+          test "$SYSTEM" = Windows
+          test "$ARCH" = X64
+          test "$JOB" = winvault
+          test "$REPO" = Dudzian/Dudzian
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          branch=security-3280-final-integration
+          base=1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          if [[ "$EVENT" == pull_request ]]; then
+            test "$PR" = 3306
+            test "$DRAFT" = true
+            test "$PR_REPO" = "$REPO"
+            test "$PR_BRANCH" = "$branch"
+            test "$PR_BASE" = "$base"
+            source_sha="$PR_HEAD"
+          elif [[ "$EVENT" == push && "$JOB" == winvault-cha ]]; then
+            test "$GITHUB_REF" = "refs/heads/$branch"
+            test "$BEFORE" = 916cb151c7cc96d992f1403e9a9533445a2ec281
+            source_sha="$GITHUB_SHA"
+          else
+            exit 1
+          fi
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.boundary.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        id: revision
+        shell: bash
+        env:
+          SOURCE: ${{ steps.boundary.outputs.source }}
+          BASE: '1bf0da2bf74c0b8fbde7e5af2c751667ae924683'
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          R7=916cb151c7cc96d992f1403e9a9533445a2ec281
+          test "$(git rev-parse "$BASE^{tree}")" = c3a2f146b8a11f0785a33df69ba1cf05972a3f3c
+          test "$(git rev-parse "$R3^{tree}")" = 2446593252158faccc1810b55d8875fc5d07fe94
+          test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
+          test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
+          test "$(git show -s --format=%P "$R7")" = "$R4"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          test "$(git show -s --format=%P HEAD)" = "$R8"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
+          test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
+          test -z "$(git status --porcelain)"
+          # Pin both payload subtrees independently of the event SHA.
+          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 5fe2b3b19eb7071761dab12c92a9616004c3e9bdb3fe8002dde96662406bf240
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+      - name: Run isolated synthetic native contract
+        id: native
+        shell: bash
+        env:
+          E2_MODE: synthetic-session
+          E2_PREFLIGHT: ${{ steps.boundary.outputs.source }}
+          E2_VERIFIED: ${{ steps.revision.outputs.source }}
+          E2_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$E2_PREFLIGHT"
+          test "$E2_PREFLIGHT" = "$E2_SOURCE"
+          test "$E2_VERIFIED" = "$E2_SOURCE"
+          # Use only the hosted image interpreter. No installer fallback.
+          tool="$(cygpath -u "$RUNNER_TOOL_CACHE")/Python/3.11.9/x64/python.exe"
+          test -x "$tool"
+          stage="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/vault.XXXXXXXX")"
+          mkdir "$stage/source"
+          git -c core.autocrlf=false archive "$E2_VERIFIED" -- tests/update/winvault_gate.py tests/update/winvault_probe.py tests/update/winvault.lock bot_core/security/license_keyring.py bot_core/security/license_macos.py bot_core/security/license_dbus.py | tar -xf - -C "$stage/source"
+          cd "$stage"
+          "$tool" -I -S -B source/tests/update/winvault_gate.py
+      - name: Reject incomplete WinVault execution
+        if: always()
+        shell: bash
+        env:
+          BOUNDARY: ${{ steps.boundary.outcome }}
+          REVISION: ${{ steps.revision.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+        run: |
+          set -euo pipefail
+          test "$BOUNDARY/$REVISION/$NATIVE" = success/success/success

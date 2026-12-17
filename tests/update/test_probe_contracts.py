@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from bot_core.security import license_keyring
-from tests.update import windows_contracts as w
+from tests.update import windows_contracts as w, winvault_probe as vault
 
 
 @pytest.mark.parametrize(
@@ -151,6 +151,7 @@ def test_acl_evidence(kind, reason):
     ],
 )
 def test_write_and_first_read(monkeypatch, mode, capsys):
+    monkeypatch.setattr(vault, "_authorize", lambda: None)  # memory-only backend
     record = []
     native = Mock()
     backend = [native]
@@ -181,14 +182,14 @@ def test_write_and_first_read(monkeypatch, mode, capsys):
     }
     if mode == "backend_error":
         del modules["keyring.backends.Windows"]
-    monkeypatch.setattr(w, "importlib", SimpleNamespace(import_module=modules.__getitem__))
+    monkeypatch.setattr(vault, "importlib", SimpleNamespace(import_module=modules.__getitem__))
     monkeypatch.setattr(license_keyring, "read_existing_password", read)
     pipe = Mock()
     with (
-        patch.object(w.logging, "basicConfig"),
+        patch.object(vault.logging, "basicConfig"),
         nullcontext() if mode == "ok" else pytest.raises(SystemExit),
     ):
-        w._worker("synthetic", "write", b"", pipe, bytes(32))
+        vault._worker("synthetic", "write", b"", pipe, bytes(32))
     if record:
         pipe.send_bytes.assert_called_once_with(
             hmac.digest(bytes(32), b"vault-probe-v1\0" + record[0].encode(), "sha256")
@@ -212,7 +213,7 @@ def test_bounded_ipc_and_reaping(mode):
     first = {"short": b"x", "wrong": b"y" * 32}.get(mode, expected)
     reader.recv_bytes.side_effect = [first, expected if mode == "extra" else EOFError()]
     with nullcontext() if mode == "ok" else pytest.raises(ValueError):
-        w._batch(ctx, "synthetic", "read", [expected, bytes(32)])
+        vault._batch(ctx, "synthetic", "read", [expected, bytes(32)])
     if proc.exitcode is None:
         proc.terminate.assert_called_once()
     if mode == "stuck":
@@ -225,7 +226,9 @@ def test_bounded_ipc_and_reaping(mode):
 @pytest.mark.parametrize(
     "mode", ["own", "absent", "foreign", "replaced", "delete_error", "retained"]
 )
-def test_cleanup_only_own_record(mode):
+def test_cleanup_only_own_record(mode, monkeypatch):
+    monkeypatch.setattr(vault, "_authorize", lambda: None)  # memory-only backend
+
     class Record(dict):
         value = "a" * 64
 
@@ -239,9 +242,9 @@ def test_cleanup_only_own_record(mode):
     ]
     if mode == "delete_error":
         native._delete_password.side_effect = OSError
-    expected = w._witness("b" * 64 if mode == "replaced" else record.value, bytes(32))
+    expected = vault._witness("b" * 64 if mode == "replaced" else record.value, bytes(32))
     with nullcontext() if mode in ("own", "absent") else pytest.raises((ValueError, OSError)):
-        w._owned_cleanup(native, "synthetic", expected, bytes(32))
+        vault._owned_cleanup(native, "synthetic", expected, bytes(32))
     if mode in ("absent", "foreign", "replaced"):
         native._delete_password.assert_not_called()
     else:
@@ -250,6 +253,7 @@ def test_cleanup_only_own_record(mode):
 
 @pytest.mark.parametrize("failure", ["write", "read", "restart", "cleanup"])
 def test_vault_always_attempts_cleanup(failure, monkeypatch):
+    monkeypatch.setattr(vault, "_authorize", lambda: None)  # memory-only backend
     actions = []
 
     def batch(ctx, service, action, witness, count=1):
@@ -257,9 +261,9 @@ def test_vault_always_attempts_cleanup(failure, monkeypatch):
         if action == failure:
             raise TimeoutError()
 
-    monkeypatch.setattr(w, "_batch", batch)
+    monkeypatch.setattr(vault, "_batch", batch)
     with pytest.raises(TimeoutError):
-        w._vault()
+        vault._vault()
     assert actions[-1] == "cleanup"
 
 
