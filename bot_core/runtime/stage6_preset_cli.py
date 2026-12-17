@@ -7,11 +7,13 @@ import difflib
 import hashlib
 import platform
 import shlex
+import stat
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from shutil import SameFileError, copy2
 from typing import Any, Dict, Iterable, Mapping, Sequence, Tuple
 
@@ -25,7 +27,12 @@ from bot_core.runtime.preset_service import (
     flatten_secret_payload,
     load_preset_payload,
 )
-from bot_core.security.file_storage import EncryptedFileSecretStorage
+from bot_core.security.base import SecretStorageError
+from bot_core.security.file_storage import (
+    EncryptedFileSecretStorage,
+    read_secret_backup,
+    validate_pbkdf2_iterations,
+)
 
 
 def _parse_overrides(items: Iterable[str]) -> Dict[str, Dict[str, object]]:
@@ -216,6 +223,100 @@ def _create_backup(source: Path, destination: Path) -> None:
         raise OSError(f"plik źródłowy {source} nie istnieje")
     destination.parent.mkdir(parents=True, exist_ok=True)
     copy2(source, destination)
+
+
+def _path_identity(path: Path) -> tuple[Path, os.stat_result | None]:
+    if os.name == "nt" and ":" in os.path.splitdrive(path)[1]:
+        raise ValueError("Alternate data stream")
+    try:
+        location = path.resolve(strict=True)
+    except FileNotFoundError:
+        location = path.resolve()
+    try:
+        return location, location.stat()
+    except FileNotFoundError:
+        return location, None
+
+
+def _windows_location(path: PureWindowsPath) -> PureWindowsPath:
+    anchor = path.anchor
+    if anchor.startswith(("\\\\?\\", "\\\\.\\")):
+        if anchor[4:8].lower() == "unc\\":
+            anchor = "\\\\" + anchor[8:]
+        elif anchor[5:] == ":\\":
+            anchor = anchor[4:]
+        else:
+            raise ValueError("Unresolved device path")
+    return PureWindowsPath(anchor, *(part.rstrip(" .") for part in path.parts[1:]))
+
+
+def _locations_overlap(
+    destination: Path, protected: Path, *, directory: bool, missing: bool
+) -> bool:
+    destination_key: PurePath = destination
+    protected_key: PurePath = protected
+    if missing and sys.platform == "darwin":
+        # Absent names cannot be compared by inode on either kind of macOS volume.
+        destination_key = Path(unicodedata.normalize("NFD", str(destination)).casefold())
+        protected_key = Path(unicodedata.normalize("NFD", str(protected)).casefold())
+    elif missing and os.name == "nt":
+        destination_key = _windows_location(PureWindowsPath(destination))
+        protected_key = _windows_location(PureWindowsPath(protected))
+    return destination_key.is_relative_to(protected_key) or (
+        not directory and protected_key.is_relative_to(destination_key)
+    )
+
+
+def _check_secret_write_paths(
+    protected_paths: Sequence[tuple[str, Path | None]],
+    file_writes: Sequence[tuple[str, Path | None]],
+    desktop_directories: Sequence[Path],
+    core_backup: tuple[Path, Path] | None,
+) -> None:
+    files = [(flag, path) for flag, path in file_writes if path is not None]
+    if not (files or desktop_directories or core_backup):
+        return
+    protected = [
+        (flag, *_path_identity(path)) for flag, path in protected_paths if path is not None
+    ]
+    if not protected:
+        return
+
+    directories = [("--desktop-root", path) for path in desktop_directories]
+    if core_backup is not None:
+        source, requested = core_backup
+        location, info = _path_identity(requested)
+        # copy2 writes into a directory, including one created by desktop setup.
+        if (info is not None and stat.S_ISDIR(info.st_mode)) or any(
+            _locations_overlap(path.resolve(), location, directory=True, missing=True)
+            for path in desktop_directories
+        ):
+            files.append(("--core-backup", requested / source.name))
+        else:
+            files.append(("--core-backup", requested))
+
+    # mkdir(parents=True) can create lexical parents that resolve away through '..'.
+    directories.extend((flag, parent) for flag, path in files for parent in path.parents)
+    directories.extend(
+        ("--desktop-root", parent) for path in desktop_directories for parent in path.parents
+    )
+    for directory, writes in ((False, files), (True, directories)):
+        for flag, path in dict.fromkeys(writes):
+            location, info = _path_identity(path)
+            for protected_flag, protected_location, protected_info in protected:
+                if flag == protected_flag:
+                    continue
+                if _locations_overlap(
+                    location,
+                    protected_location,
+                    directory=directory,
+                    missing=info is None or protected_info is None,
+                ) or (
+                    info is not None
+                    and protected_info is not None
+                    and os.path.samestat(info, protected_info)
+                ):
+                    raise SecretStorageError(f"Kolizja ścieżek: {flag} oraz {protected_flag}.")
 
 
 def _format_risk_summary(summary: Dict[str, Dict[str, object]]) -> str:
@@ -468,8 +569,9 @@ def _load_secret_payload(path: Path) -> Mapping[str, Any]:
 
 
 def _resolve_passphrase(args: argparse.Namespace) -> str:
+    direct_passphrase: str | None = args.secret_passphrase
     provided = [
-        bool(args.secret_passphrase),
+        bool(direct_passphrase),
         bool(args.secret_passphrase_env),
         bool(args.secret_passphrase_file),
     ]
@@ -478,8 +580,8 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
             "Hasło magazynu sekretów może pochodzić tylko z jednego źródła (parametr, plik lub zmienna środowiskowa)."
         )
 
-    if args.secret_passphrase:
-        return args.secret_passphrase
+    if direct_passphrase:
+        return direct_passphrase
     if args.secret_passphrase_file:
         path = Path(args.secret_passphrase_file).expanduser()
         try:
@@ -499,8 +601,9 @@ def _resolve_passphrase(args: argparse.Namespace) -> str:
 
 
 def _resolve_rotation_passphrase(args: argparse.Namespace, current: str) -> str:
+    direct_passphrase: str | None = args.secrets_rotate_passphrase
     provided = [
-        bool(args.secrets_rotate_passphrase),
+        bool(direct_passphrase),
         bool(args.secrets_rotate_passphrase_env),
         bool(args.secrets_rotate_passphrase_file),
     ]
@@ -509,8 +612,8 @@ def _resolve_rotation_passphrase(args: argparse.Namespace, current: str) -> str:
             "Nowe hasło magazynu sekretów może pochodzić tylko z jednego źródła (parametr, plik lub zmienna środowiskowa)."
         )
 
-    if args.secrets_rotate_passphrase:
-        return args.secrets_rotate_passphrase
+    if direct_passphrase:
+        return direct_passphrase
     if args.secrets_rotate_passphrase_file:
         path = Path(args.secrets_rotate_passphrase_file).expanduser()
         try:
@@ -686,12 +789,95 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
     parser = _configure_migration_parser()
     provided_args = list(argv)
     args = parser.parse_args(provided_args)
+    if args.secrets_rotate_iterations is not None:
+        try:
+            validate_pbkdf2_iterations(args.secrets_rotate_iterations)
+        except SecretStorageError as exc:
+            parser.error(str(exc))
 
-    core_path = Path(args.core_config)
+    rotation_requested = any(
+        (
+            args.secrets_rotate_passphrase,
+            args.secrets_rotate_passphrase_file,
+            args.secrets_rotate_passphrase_env,
+            args.secrets_rotate_iterations is not None,
+        )
+    )
+    backup_requested = bool(args.secrets_backup or args.secrets_backup_stdout)
+    recover_requested = bool(args.secrets_recover_from)
+    backup_request = args.core_backup
+    configuration_backup: tuple[Path, Path] | None = None
+
+    try:
+        core_path = Path(args.core_config).expanduser()
+        destination = Path(args.output).expanduser() if args.output else core_path
+        destination_existed = destination.exists()
+        summary_path = Path(args.summary_json).expanduser() if args.summary_json else None
+        desktop_paths = (
+            build_desktop_app_paths_from_root(
+                Path(args.desktop_root).expanduser(), create_directories=False
+            )
+            if args.desktop_root
+            else None
+        )
+        desktop_directories = (
+            (desktop_paths.logs_dir, desktop_paths.presets_dir, desktop_paths.models_dir)
+            if desktop_paths is not None
+            else ()
+        )
+        secrets_input_path = Path(args.secrets_input).expanduser() if args.secrets_input else None
+        used_default_vault = bool(
+            not args.secrets_output
+            and desktop_paths is not None
+            and (secrets_input_path or rotation_requested or backup_requested or recover_requested)
+        )
+        secrets_output_path = (
+            Path(args.secrets_output).expanduser() if args.secrets_output else None
+        )
+        if used_default_vault and desktop_paths is not None:
+            secrets_output_path = desktop_paths.secret_vault_file
+
+        backup_source_path = (
+            Path(args.secrets_recover_from).expanduser()
+            if recover_requested and (not args.dry_run or summary_path or desktop_directories)
+            else None
+        )
+        secrets_backup_path = (
+            Path(args.secrets_backup).expanduser()
+            if args.secrets_backup and not args.dry_run and secrets_output_path is not None
+            else None
+        )
+        if backup_request is not None and not args.dry_run:
+            backup_source = destination if destination_existed else core_path
+            configuration_backup = (
+                backup_source,
+                _resolve_backup_path(backup_source, backup_request),
+            )
+
+        _check_secret_write_paths(
+            (
+                ("--secrets-output", secrets_output_path),
+                ("--secrets-recover-from", backup_source_path),
+            ),
+            (
+                ("--output", None if args.dry_run else destination),
+                ("--secrets-backup", secrets_backup_path),
+                ("--summary-json", summary_path),
+                (
+                    "--secrets-output",
+                    secrets_output_path if backup_source_path and not args.dry_run else None,
+                ),
+            ),
+            desktop_directories,
+            configuration_backup,
+        )
+    except SecretStorageError as exc:
+        parser.error(str(exc))
+    except (OSError, RuntimeError, ValueError):
+        parser.error("Nie można bezpiecznie ustalić ścieżek migracji.")
+
     if not core_path.exists():
         raise SystemExit(f"Plik core.yaml nie istnieje: {core_path}")
-    destination = Path(args.output).expanduser() if args.output else core_path
-    destination_existed = destination.exists()
     if destination_existed:
         original_bytes = destination.read_bytes()
         core_original_checksum = hashlib.sha256(original_bytes).hexdigest()
@@ -700,10 +886,8 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
 
     sanitised_invocation = _sanitise_stage6_invocation(provided_args)
 
-    summary_path = Path(args.summary_json).expanduser() if args.summary_json else None
-    desktop_paths = None
-    if args.desktop_root:
-        desktop_paths = build_desktop_app_paths_from_root(args.desktop_root)
+    if desktop_paths is not None:
+        desktop_paths.ensure_directories()
 
     preset = load_preset_payload(args.preset)
     service = PresetConfigService(core_path)
@@ -721,35 +905,29 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
     except OSError:
         original_text = None
 
-    backup_request = args.core_backup
     created_backup_path: Path | None = None
-    if backup_request is not None:
-        if args.dry_run:
-            print("Tryb dry-run: pominięto utworzenie kopii zapasowej (--core-backup).")
+    if backup_request is not None and args.dry_run:
+        print("Tryb dry-run: pominięto utworzenie kopii zapasowej (--core-backup).")
+    if configuration_backup is not None:
+        backup_source, backup_path = configuration_backup
+        try:
+            _create_backup(backup_source, backup_path)
+        except SameFileError as exc:
+            raise SystemExit(
+                "Ścieżka kopii zapasowej nie może wskazywać na ten sam plik co konfiguracja."
+            ) from exc
+        except OSError as exc:
+            raise SystemExit(
+                f"Nie udało się utworzyć kopii zapasowej {backup_source}: {exc}"
+            ) from exc
         else:
-            backup_source = destination if destination_existed else core_path
-            backup_path = _resolve_backup_path(
-                backup_source,
-                None if backup_request == "" else backup_request,
-            )
-            try:
-                _create_backup(backup_source, backup_path)
-            except SameFileError as exc:
-                raise SystemExit(
-                    "Ścieżka kopii zapasowej nie może wskazywać na ten sam plik co konfiguracja."
-                ) from exc
-            except OSError as exc:
-                raise SystemExit(
-                    f"Nie udało się utworzyć kopii zapasowej {backup_source}: {exc}"
-                ) from exc
-            else:
-                created_backup_path = backup_path
-                print(
-                    "Utworzono kopię zapasową {source} → {dest}".format(
-                        source=backup_source,
-                        dest=backup_path,
-                    )
+            created_backup_path = backup_path
+            print(
+                "Utworzono kopię zapasową {source} → {dest}".format(
+                    source=backup_source,
+                    dest=backup_path,
                 )
+            )
 
     rendered = service.save(destination=destination, dry_run=args.dry_run)
 
@@ -768,27 +946,8 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
     if args.core_diff:
         _print_core_diff(destination, original_text, rendered)
 
-    secrets_input_path = Path(args.secrets_input).expanduser() if args.secrets_input else None
-    secrets_output_path: Path | None = None
-    used_default_vault = False
-    if args.secrets_output:
-        secrets_output_path = Path(args.secrets_output).expanduser()
-    elif secrets_input_path and desktop_paths is not None:
-        secrets_output_path = desktop_paths.secret_vault_file
-        used_default_vault = True
-        if not args.dry_run:
-            print(f"Użyto domyślnego magazynu sekretów: {secrets_output_path}")
-
-    rotation_requested = any(
-        (
-            args.secrets_rotate_passphrase,
-            args.secrets_rotate_passphrase_file,
-            args.secrets_rotate_passphrase_env,
-            args.secrets_rotate_iterations is not None,
-        )
-    )
-    backup_requested = bool(args.secrets_backup or args.secrets_backup_stdout)
-    recover_requested = bool(args.secrets_recover_from)
+    if used_default_vault and not args.dry_run:
+        print(f"Użyto domyślnego magazynu sekretów: {secrets_output_path}")
 
     secrets_payload: Mapping[str, Any] | None = None
     secrets_source_label: str | None = None
@@ -800,27 +959,13 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
         secrets_source_label = f"plik {secrets_input_path}"
         secrets_source_path = secrets_input_path
 
-    if (
-        secrets_output_path is None
-        and desktop_paths is not None
-        and (
-            secrets_payload is not None
-            or rotation_requested
-            or backup_requested
-            or recover_requested
-        )
-    ):
-        secrets_output_path = desktop_paths.secret_vault_file
-        if not used_default_vault and not args.dry_run:
-            print(f"Użyto domyślnego magazynu sekretów: {secrets_output_path}")
-        used_default_vault = True
-
     secret_entries: dict[str, str] | None = None
     skipped_by_include: list[str] = []
     skipped_by_exclude: list[str] = []
     missing_includes: list[str] = []
     if secrets_payload is not None:
-        secret_entries = flatten_secret_payload(secrets_payload)
+        flattened_entries = flatten_secret_payload(secrets_payload)
+        secret_entries = flattened_entries
         include_filters = [item.strip() for item in args.secrets_include if item and item.strip()]
         exclude_filters = [item.strip() for item in args.secrets_exclude if item and item.strip()]
         if include_filters or exclude_filters:
@@ -830,7 +975,7 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
                 skipped_by_exclude,
                 missing_includes,
             ) = _apply_secret_filters(
-                secret_entries,
+                flattened_entries,
                 include=include_filters,
                 exclude=exclude_filters,
             )
@@ -948,10 +1093,9 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
         if backup_requested:
             print("Tryb dry-run: pominięto zapis kopii zapasowej magazynu sekretów.")
     else:
-        if recover_requested and secrets_output_path is not None:
-            backup_source_path = Path(args.secrets_recover_from).expanduser()
+        if backup_source_path is not None and secrets_output_path is not None:
             try:
-                backup_text = backup_source_path.read_text(encoding="utf-8")
+                backup = read_secret_backup(backup_source_path)
             except OSError as exc:
                 raise SystemExit(
                     f"Nie udało się odczytać kopii zapasowej magazynu sekretów: {exc}"
@@ -959,7 +1103,7 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
             storage = EncryptedFileSecretStorage.recover_from_backup(
                 secrets_output_path,
                 _current_passphrase(),
-                backup_text,
+                backup,
             )
             resolved_passphrase = _current_passphrase()
             recovered_from_backup = True
@@ -1022,12 +1166,11 @@ def _run_stage6_migration(argv: Sequence[str]) -> int:
         if backup_requested and secrets_output_path is not None:
             storage = _ensure_storage()
             snapshot = storage.export_backup()
-            if args.secrets_backup:
-                backup_path = Path(args.secrets_backup).expanduser()
-                backup_path.parent.mkdir(parents=True, exist_ok=True)
-                backup_path.write_text(snapshot, encoding="utf-8")
-                backup_path_written = backup_path
-                print(f"Zapisano kopię zapasową magazynu sekretów do {backup_path}")
+            if secrets_backup_path is not None:
+                secrets_backup_path.parent.mkdir(parents=True, exist_ok=True)
+                secrets_backup_path.write_text(snapshot, encoding="utf-8")
+                backup_path_written = secrets_backup_path
+                print(f"Zapisano kopię zapasową magazynu sekretów do {secrets_backup_path}")
             if args.secrets_backup_stdout:
                 print(snapshot)
                 backup_stdout_snapshot = snapshot

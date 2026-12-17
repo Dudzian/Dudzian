@@ -13,13 +13,13 @@ import time
 import uuid
 from collections.abc import Iterable as IterableABC
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import (
-    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -48,12 +48,18 @@ from bot_core.config.loader import load_core_config, load_runtime_app_config
 from bot_core.config.models import CoreConfig, RuntimeAppConfig, RuntimeEntrypointConfig
 from bot_core.data.base import OHLCVRequest
 from bot_core.data.intervals import interval_to_milliseconds
-from bot_core.marketplace import MarketplaceTrustPolicy, PresetRepository, decode_key_material
+from bot_core.marketplace import (
+    MarketplaceTrustPolicy,
+    PresetDocument,
+    PresetRepository,
+    decode_key_material,
+)
 from bot_core.execution.base import ExecutionContext, ExecutionService
 from bot_core.execution.paper import MarketMetadata, PaperTradingExecutionService
 from bot_core.generated import trading_pb2, trading_pb2_grpc
 from bot_core.observability import get_global_metrics_registry
 from bot_core.observability.exporters import LocalPrometheusExporter
+from bot_core.runtime.startup import StartupCancelled, StartupGate
 from bot_core.runtime._grpc_support import validate_plaintext_grpc_host
 from bot_core.security.base import SecretManager, SecretStorage
 from bot_core.exchanges.base import (
@@ -72,8 +78,7 @@ def _build_trading_engine_stub() -> ModuleType:
         values: Mapping[str, float] | None = None
         metadata: Mapping[str, Any] | None = None
 
-    module.TradingParameters = TradingParameters
-    module.__all__ = ["TradingParameters"]
+    module.__dict__.update(TradingParameters=TradingParameters, __all__=["TradingParameters"])
     return module
 
 
@@ -106,14 +111,12 @@ from bot_core.runtime.pipeline import (  # noqa: E402
 )
 from bot_core.runtime.realtime import DailyTrendRealtimeRunner  # noqa: E402
 from bot_core.runtime.risk_service import (  # noqa: E402
+    RiskSnapshot,
     RiskSnapshotBuilder,
     RiskSnapshotPublisher,
     RiskSnapshotStore,
 )
 from bot_core.strategies.catalog import DEFAULT_STRATEGY_CATALOG
-
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from bot_core.marketplace import PresetDocument
 
 _ISO_TO_INTERVAL: Mapping[str, str] = {
     "PT1M": "1m",
@@ -174,7 +177,10 @@ def _interval_from_iso(granularity: Optional[trading_pb2.CandleGranularity], def
 
 
 def _normalize_decision_record(entry: Mapping[str, Any]) -> Mapping[str, Any]:
-    return normalize_decision_journal_entry(entry)
+    normalized = normalize_decision_journal_entry(entry)
+    if not isinstance(normalized, Mapping):
+        raise TypeError("Normalized decision journal entry must be a mapping")
+    return normalized
 
 
 def _export_decision_records(journal: Any) -> list[Mapping[str, Any]]:
@@ -410,6 +416,9 @@ class DefaultAlertRouterStub:
 
     def dispatch(self, message: AlertMessage) -> None:  # pragma: no cover - stub
         del message
+
+    def health_snapshot(self) -> Mapping[str, Mapping[str, object]]:
+        return {}
 
 
 class _GuiStub:
@@ -727,22 +736,61 @@ class LocalRuntimeContext:
     retrain_scheduler: LocalRetrainScheduler | None = None
     cloud_orchestrator: Any | None = None
     _started: bool = field(default=False, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+    _lifecycle_lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False
+    )
+    _close_requested: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False
+    )
+    _startup_cancellation: StartupGate | None = field(default=None, init=False, repr=False)
+
+    def bind_start_cancellation(self, cancelled: StartupGate) -> None:
+        self._startup_cancellation = cancelled
+
+    def _start_cancelled(self) -> bool:
+        cancellation = self._startup_cancellation
+        return self._close_requested.is_set() or (
+            cancellation is not None and cancellation.is_cancelled()
+        )
+
+    def request_close(self) -> None:
+        self._close_requested.set()
 
     def start(self, *, auto_confirm: bool = True) -> None:
-        if self._started:
+        with self._lifecycle_lock:
+            try:
+                self._start(auto_confirm=auto_confirm)
+            except StartupCancelled:
+                return
+            except BaseException:
+                self.close()
+                raise
+
+    def _start(self, *, auto_confirm: bool) -> None:
+        if self._closed:
+            raise RuntimeError("Kontekst runtime został zamknięty")
+        if self._started or self._start_cancelled():
             return
+        startup = self._startup_cancellation or StartupGate()
         if self.prometheus_exporter is not None:
             try:
-                self.prometheus_exporter.start()
+                startup.run(self.prometheus_exporter.start)
             except OSError:
                 _LOGGER.warning("Eksporter Prometheus nie został uruchomiony (port zajęty?)")
                 self.prometheus_exporter = None
+        if self._start_cancelled():
+            return
         if self.risk_publisher is not None:
             try:
-                snapshots = self.risk_publisher.publish_once()
+                snapshots = startup.run(self.risk_publisher.publish_once)
+            except StartupCancelled:
+                raise
             except Exception:  # pragma: no cover - diagnostyczne logowanie
                 _LOGGER.exception("Initial risk snapshot publication failed")
                 snapshots = ()
+            if self._start_cancelled():
+                return
             if not snapshots and self.risk_store is not None:
                 fallback = trading_pb2.RiskState(
                     profile=trading_pb2.RISK_PROFILE_BALANCED,
@@ -752,21 +800,35 @@ class LocalRuntimeContext:
                     used_leverage=0.0,
                 )
                 fallback.generated_at.CopyFrom(_timestamp_from_ms(int(time.time() * 1000)))
-                self.risk_store.append(fallback, metadata={"source": "fallback"})
+                startup.run(self.risk_store.append, fallback, metadata={"source": "fallback"})
+            if self._start_cancelled():
+                return
             try:
-                self.risk_publisher.start()
+                startup.run(self.risk_publisher.start)
+            except StartupCancelled:
+                raise
             except Exception:  # pragma: no cover - diagnostyczne logowanie
                 _LOGGER.exception("Unable to start RiskSnapshotPublisher thread")
         try:
-            self.auto_trader.configure_controller_runner(self.runner)
+            startup.run(self.auto_trader.configure_controller_runner, self.runner)
+        except StartupCancelled:
+            raise
         except Exception:  # pragma: no cover - diagnostyczne logowanie
             _LOGGER.exception("Failed to attach controller runner")
-        self.auto_trader.start()
+        if self._start_cancelled():
+            return
+        startup.run(self.auto_trader.start)
+        if self._start_cancelled():
+            return
         if auto_confirm or getattr(self.entrypoint, "trusted_auto_confirm", False):
-            self.auto_trader.confirm_auto_trade(True)
+            startup.run(self.auto_trader.confirm_auto_trade, True)
         self._started = True
 
     def stop(self) -> None:
+        with self._lifecycle_lock:
+            self._stop()
+
+    def _stop(self) -> None:
         if self.risk_publisher is not None:
             try:
                 self.risk_publisher.stop()
@@ -797,15 +859,29 @@ class LocalRuntimeContext:
         self._started = False
 
     def close(self) -> None:
-        self.stop()
+        self.request_close()
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._stop()
+            finally:
+                close_bootstrap = getattr(self.pipeline.bootstrap, "close", None)
+                if callable(close_bootstrap):
+                    close_bootstrap()
 
     def __enter__(self) -> "LocalRuntimeContext":
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb
-        self.stop()
+        self.close()
 
     def authorize(self, rpc_context: grpc.ServicerContext | None) -> None:
         if self.auth_token is None or rpc_context is None:
@@ -836,7 +912,7 @@ class LocalRuntimeContext:
         if not self.marketplace_enabled or self.marketplace_repository is None:
             return ()
         try:
-            return self.marketplace_repository.load_all(
+            documents = self.marketplace_repository.load_all(
                 signing_keys=(
                     self.marketplace_signing_keys
                     if self.marketplace_environment != "production"
@@ -844,6 +920,11 @@ class LocalRuntimeContext:
                 ),
                 trust_policy=self.marketplace_trust_policy,
             )
+            if not isinstance(documents, tuple) or not all(
+                isinstance(document, PresetDocument) for document in documents
+            ):
+                raise TypeError("Marketplace repository must return a tuple of preset documents")
+            return documents
         except Exception:  # pragma: no cover - diagnostyka presetów
             _LOGGER.debug("Nie udało się odczytać presetów Marketplace", exc_info=True)
             return ()
@@ -894,7 +975,7 @@ class LocalRuntimeContext:
     ) -> tuple["PresetDocument", bytes]:
         if self.marketplace_repository is None:
             raise RuntimeError("Marketplace repository not configured")
-        return self.marketplace_repository.export_preset(
+        document, payload = self.marketplace_repository.export_preset(
             preset_id,
             format=format,
             signing_keys=(
@@ -904,15 +985,21 @@ class LocalRuntimeContext:
             ),
             trust_policy=self.marketplace_trust_policy,
         )
+        if not isinstance(document, PresetDocument) or not isinstance(payload, bytes):
+            raise TypeError("Marketplace export must return a preset document and bytes")
+        return document, payload
 
     def remove_marketplace_preset(self, preset_id: str) -> bool:
         repo = self.marketplace_repository
         if repo is None:
             return False
         removed = repo.remove(preset_id)
+        if not isinstance(removed, bool):
+            raise TypeError("Marketplace removal must return a boolean")
         if removed:
             self.reload_marketplace_presets()
-        return removed
+            return True
+        return False
 
     def get_marketplace_preset(self, preset_id: str) -> "PresetDocument | None":
         repo = self.marketplace_repository
@@ -1014,7 +1101,8 @@ class LocalRuntimeContext:
             slug = "preset"
 
         created_at = str(preset.get("created_at") or _now_utc().isoformat())
-        metadata = preset.get("metadata") if isinstance(preset.get("metadata"), Mapping) else {}
+        supplied_metadata = preset.get("metadata")
+        metadata = supplied_metadata if isinstance(supplied_metadata, Mapping) else {}
         preset_record: dict[str, Any] = {
             "id": str(preset.get("id") or uuid.uuid4()),
             "name": name,
@@ -1045,7 +1133,7 @@ class LocalRuntimeContext:
         if not directory.exists():
             return []
 
-        presets: list[dict[str, Any]] = []
+        presets: list[Mapping[str, Any]] = []
         try:
             files = sorted(directory.glob("*.json"))
         except Exception:  # pragma: no cover - błędy systemu plików
@@ -1135,6 +1223,8 @@ class LocalRuntimeContext:
         except Exception as exc:
             raise RuntimeError(f"Nie udało się wczytać presetu: {candidate!s}") from exc
 
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Preset strategii musi być obiektem JSON: {candidate!s}")
         payload.setdefault("path", str(candidate))
         payload.setdefault("slug", candidate.stem)
         return payload
@@ -1207,7 +1297,12 @@ class LocalRuntimeContext:
         exporter = self.prometheus_exporter
         if exporter is None:
             return None
-        return exporter.metrics_url
+        endpoint = exporter.metrics_url
+        if endpoint is None:
+            return None
+        if not isinstance(endpoint, str):
+            raise TypeError("Metrics endpoint must be a string or None")
+        return endpoint
 
 
 class _CloudHealthMixin:
@@ -1300,6 +1395,7 @@ class _MarketDataServicer(_CloudHealthMixin, trading_pb2_grpc.MarketDataServiceS
         return generated
 
     def GetOhlcvHistory(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         symbol = (
             request.instrument.symbol
@@ -1354,6 +1450,7 @@ class _MarketDataServicer(_CloudHealthMixin, trading_pb2_grpc.MarketDataServiceS
         return trading_pb2.GetOhlcvHistoryResponse(candles=candles, has_more=False)
 
     def StreamOhlcv(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         history_request = trading_pb2.GetOhlcvHistoryRequest()
         history_request.instrument.CopyFrom(request.instrument)
@@ -1371,6 +1468,7 @@ class _MarketDataServicer(_CloudHealthMixin, trading_pb2_grpc.MarketDataServiceS
             yield trading_pb2.StreamOhlcvUpdate(increment=increment)
 
     def ListTradableInstruments(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         requested_exchange = (request.exchange or "").strip().upper()
         context_exchange = (self._context.exchange_name or "PAPER").upper()
@@ -1399,26 +1497,29 @@ class _OrderServicer(_CloudHealthMixin, trading_pb2_grpc.OrderServiceServicer):
         self._lock = threading.Lock()
 
     def _map_side(self, side: int) -> str:
-        return {
+        sides: dict[int, str] = {
             trading_pb2.ORDER_SIDE_BUY: "buy",
             trading_pb2.ORDER_SIDE_SELL: "sell",
-        }.get(side, "buy")
+        }
+        return sides.get(side, "buy")
 
     def _map_type(self, order_type: int) -> str:
-        return {
+        order_types: dict[int, str] = {
             trading_pb2.ORDER_TYPE_MARKET: "market",
             trading_pb2.ORDER_TYPE_LIMIT: "limit",
             trading_pb2.ORDER_TYPE_STOP_MARKET: "stop_market",
             trading_pb2.ORDER_TYPE_STOP_LIMIT: "stop_limit",
-        }.get(order_type, "market")
+        }
+        return order_types.get(order_type, "market")
 
     def _map_tif(self, tif: int) -> str | None:
-        return {
+        time_in_force: dict[int, str] = {
             trading_pb2.TIME_IN_FORCE_GTC: "GTC",
             trading_pb2.TIME_IN_FORCE_GTD: "GTD",
             trading_pb2.TIME_IN_FORCE_IOC: "IOC",
             trading_pb2.TIME_IN_FORCE_FOK: "FOK",
-        }.get(tif)
+        }
+        return time_in_force.get(tif)
 
     def SubmitOrder(self, request, context):  # noqa: N802
         self._context.authorize(context)
@@ -1491,13 +1592,16 @@ class _RiskServicer(_CloudHealthMixin, trading_pb2_grpc.RiskServiceServicer):
     def __init__(self, context: LocalRuntimeContext) -> None:
         if context.risk_store is None:
             raise RuntimeError("Risk store is not configured")
+        self._context = context
         self._store = context.risk_store
 
     def GetRiskState(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         return self._store.latest()
 
     def StreamRiskState(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         for snapshot in self._store.history():
             yield snapshot
@@ -1520,6 +1624,7 @@ class _MetricsServicer(_CloudHealthMixin, trading_pb2_grpc.MetricsServiceService
         self._context = context
 
     def StreamMetrics(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         snapshot = trading_pb2.MetricsSnapshot(
             generated_at=_timestamp_from_ms(int(time.time() * 1000)),
@@ -1535,6 +1640,7 @@ class _MetricsServicer(_CloudHealthMixin, trading_pb2_grpc.MetricsServiceService
         yield snapshot
 
     def PushMetrics(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         self._apply_cloud_health_metadata(context)
         del request, context
         return trading_pb2.MetricsAck(accepted=True)
@@ -1614,8 +1720,10 @@ class _RuntimeServicer(_CloudHealthMixin, trading_pb2_grpc.RuntimeServiceService
                 return None
             if ts.seconds == 0 and ts.nanos == 0:
                 return None
-            dt = ts.ToDatetime().replace(tzinfo=timezone.utc)
-            return dt.isoformat().replace("+00:00", "Z")
+            dt = ts.ToDatetime()
+            if not isinstance(dt, datetime):
+                raise TypeError("Protobuf timestamp must convert to a datetime")
+            return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
 
         since = None
         until = None
@@ -1829,6 +1937,7 @@ class _HealthServicer(_CloudHealthMixin, trading_pb2_grpc.HealthServiceServicer)
         self._context = context
 
     def Check(self, request, context):  # noqa: N802
+        self._context.authorize(context)
         del request
         self._apply_cloud_health_metadata(context)
         response = trading_pb2.HealthCheckResponse(
@@ -2102,22 +2211,22 @@ class LocalRuntimeGateway:
         instrument.exchange = str(params.get("exchange") or "")
         if params.get("granularity"):
             request.granularity.iso8601_duration = str(params.get("granularity"))
-        if params.get("limit"):
-            request.limit = int(params.get("limit"))
-        if params.get("start_ms"):
-            request.start_time.CopyFrom(_timestamp_from_ms(int(params.get("start_ms"))))
-        if params.get("end_ms"):
-            request.end_time.CopyFrom(_timestamp_from_ms(int(params.get("end_ms"))))
+        if limit := params.get("limit"):
+            request.limit = int(limit)
+        if start_ms := params.get("start_ms"):
+            request.start_time.CopyFrom(_timestamp_from_ms(int(start_ms)))
+        if end_ms := params.get("end_ms"):
+            request.end_time.CopyFrom(_timestamp_from_ms(int(end_ms)))
         response = self._market.GetOhlcvHistory(request, None)
         candles = [_serialize_candle(candle) for candle in response.candles]
         return {"candles": candles, "has_more": response.has_more}
 
     def _stream_ohlcv(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
+        if params.get("limit"):
+            raise ValueError("limit is available only for OHLCV history")
         request = trading_pb2.StreamOhlcvRequest()
         instrument = request.instrument
         instrument.symbol = str(params.get("symbol") or "") or self._context.primary_symbol
-        if params.get("limit"):
-            request.limit = int(params.get("limit"))
         stream = self._market.StreamOhlcv(request, None)
         snapshot: list[Mapping[str, Any]] = []
         updates: list[Mapping[str, Any]] = []
@@ -2420,13 +2529,16 @@ class LocalRuntimeServer:
         port: int = 0,
         max_workers: int = 16,
         interceptors: Sequence[grpc.ServerInterceptor] | None = None,
+        server_credentials: grpc.ServerCredentials | None = None,
     ) -> None:
         host = validate_plaintext_grpc_host(host)
         self._context = context
+        self._startup: StartupGate | None = None
         server_interceptors = tuple(interceptors or ())
         self._server = grpc.server(
             ThreadPoolExecutor(max_workers=max_workers),
             interceptors=server_interceptors,
+            options=(("grpc.so_reuseport", 0),) if server_credentials is not None else None,
         )
         trading_pb2_grpc.add_MarketDataServiceServicer_to_server(
             _MarketDataServicer(context), self._server
@@ -2447,7 +2559,10 @@ class LocalRuntimeServer:
                 self._server,
             )
         address = f"{host}:{port}"
-        bound = self._server.add_insecure_port(address)
+        if server_credentials is None:
+            bound = self._server.add_insecure_port(address)
+        else:
+            bound = self._server.add_secure_port(address, server_credentials)
         if bound == 0:
             raise RuntimeError(f"Nie udało się zbindować adresu {address}")
         if port == 0:
@@ -2463,8 +2578,14 @@ class LocalRuntimeServer:
     def grpc_server(self) -> grpc.Server:
         return self._server
 
+    def bind_start_cancellation(self, startup: StartupGate) -> None:
+        self._startup = startup
+
     def start(self) -> None:
-        self._server.start()
+        if self._startup is None:
+            self._server.start()
+        else:
+            self._startup.run(self._server.start)
 
     def stop(self, grace: float | None = 0.0) -> None:
         self._server.stop(grace).wait()
@@ -2478,6 +2599,24 @@ def build_local_runtime_context(
     config_path: str | Path = "config/runtime.yaml",
     entrypoint: str | None = None,
     secret_manager: SecretManager | None = None,
+) -> LocalRuntimeContext:
+    with ExitStack() as attempt:
+        context = _build_local_runtime_context(
+            config_path=config_path,
+            entrypoint=entrypoint,
+            secret_manager=secret_manager,
+            attempt=attempt,
+        )
+        attempt.pop_all()
+    return context
+
+
+def _build_local_runtime_context(
+    *,
+    config_path: str | Path,
+    entrypoint: str | None,
+    secret_manager: SecretManager | None,
+    attempt: ExitStack,
 ) -> LocalRuntimeContext:
     runtime_config = load_runtime_app_config(config_path)
     entrypoint_name = entrypoint or runtime_config.trading.default_entrypoint
@@ -2579,6 +2718,9 @@ def build_local_runtime_context(
         core_config=sanitized_core_config,
         runtime_config=runtime_config,
     )
+    close_bootstrap = getattr(pipeline.bootstrap, "close", None)
+    if callable(close_bootstrap):
+        attempt.callback(close_bootstrap)
     execution_service = getattr(pipeline, "execution_service", None)
     if (
         execution_service is not None
@@ -2659,16 +2801,21 @@ def build_local_runtime_context(
             try:
                 catalog = getattr(pipeline.controller, "strategy_catalog", None)
                 available = None
-                if hasattr(catalog, "available") and callable(catalog.available):
-                    available = catalog.available()  # type: ignore[call-arg]
+                available_strategies = getattr(catalog, "available", None)
+                if callable(available_strategies):
+                    available = available_strategies()
                 elif hasattr(DEFAULT_STRATEGY_CATALOG, "describe_engines"):
                     available = [
-                        entry["name"] for entry in DEFAULT_STRATEGY_CATALOG.describe_engines()
+                        str(entry["engine"])
+                        for entry in DEFAULT_STRATEGY_CATALOG.describe_engines(
+                            capability_guard=pipeline.bootstrap.capability_guard
+                        )
                     ]
                 if available:
                     adaptive_learner.register_strategies("trend", available)
-                if hasattr(catalog, "attach_adaptive_learner"):
-                    catalog.attach_adaptive_learner(adaptive_learner)  # type: ignore[call-arg]
+                attach_learner = getattr(catalog, "attach_adaptive_learner", None)
+                if callable(attach_learner):
+                    attach_learner(adaptive_learner)
                 journal = getattr(pipeline.bootstrap, "decision_journal", None)
                 if journal is not None:
                     pipeline.bootstrap.decision_journal = AdaptiveDecisionJournal(
@@ -2710,6 +2857,7 @@ def build_local_runtime_context(
                     output_dir=output_dir,
                     ai_manager=getattr(pipeline.bootstrap, "ai_manager", None),
                     journal=getattr(pipeline.bootstrap, "decision_journal", None),
+                    capability_guard=pipeline.bootstrap.capability_guard,
                 )
             except Exception:  # pragma: no cover - diagnostyka
                 _LOGGER.debug("Nie udało się zbudować harmonogramu retrainingu", exc_info=True)
@@ -2733,10 +2881,11 @@ def build_local_runtime_context(
     risk_engine = getattr(pipeline.bootstrap, "risk_engine", None)
     if risk_engine is not None:
         try:
-            risk_store = RiskSnapshotStore(maxlen=512)
+            snapshot_store = RiskSnapshotStore(maxlen=512)
+            risk_store = snapshot_store
             risk_builder = RiskSnapshotBuilder(risk_engine)
 
-            def _append_snapshot(snapshot: Any) -> None:
+            def _append_snapshot(snapshot: RiskSnapshot) -> None:
                 try:
                     proto = snapshot.to_proto()
                 except Exception:  # pragma: no cover - diagnostyka konwersji
@@ -2744,7 +2893,7 @@ def build_local_runtime_context(
                         "Nie udało się przekształcić RiskSnapshot w protobuf", exc_info=True
                     )
                     return
-                risk_store.append(proto)
+                snapshot_store.append(proto)
 
             risk_publisher = RiskSnapshotPublisher(
                 risk_builder,
@@ -2757,7 +2906,6 @@ def build_local_runtime_context(
     metrics_registry = get_global_metrics_registry()
     observability_cfg = getattr(runtime_config, "observability", None)
     prometheus_exporter: LocalPrometheusExporter | None = None
-    alert_sink_token: str | None = None
     if observability_cfg is not None:
         metrics_cfg = getattr(observability_cfg, "prometheus", None)
         if metrics_cfg is not None and getattr(metrics_cfg, "enabled", True):
@@ -2766,6 +2914,7 @@ def build_local_runtime_context(
                 port=int(getattr(metrics_cfg, "port", 0) or 0),
                 metrics_path=getattr(metrics_cfg, "path", "/metrics"),
                 registry=metrics_registry,
+                capability_guard=pipeline.bootstrap.capability_guard,
             )
         alerts_cfg = getattr(observability_cfg, "alerts", None)
         if alerts_cfg is not None:
@@ -2775,7 +2924,8 @@ def build_local_runtime_context(
             except Exception:
                 severity_enum = AlertSeverity.WARNING
             try:
-                alert_sink_token = ensure_offline_logging_sink(min_severity=severity_enum)
+                # The dispatcher owns this singleton across local contexts.
+                ensure_offline_logging_sink(min_severity=severity_enum)
             except Exception:  # pragma: no cover - rejestracja alertów nie powinna blokować
                 _LOGGER.debug("Nie udało się zarejestrować sinka alertów offline", exc_info=True)
     marketplace_cfg = getattr(runtime_config, "marketplace", None)
@@ -2833,7 +2983,6 @@ def build_local_runtime_context(
         metrics_registry=metrics_registry,
         auth_token=getattr(runtime_config.execution, "auth_token", None),
         prometheus_exporter=prometheus_exporter,
-        alert_sink_token=alert_sink_token,
         marketplace_repository=marketplace_repository,
         marketplace_signing_keys=marketplace_signing_keys,
         marketplace_trust_policy=marketplace_trust_policy,

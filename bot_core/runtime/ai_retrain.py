@@ -5,10 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Mapping, MutableMapping, Sequence
+from typing import TYPE_CHECKING, Sequence
 
-from bot_core.runtime.schedulers import AutoRetrainScheduler
+from bot_core.ai._license import ensure_ai_signals_enabled
 from bot_core.ai.pipeline import TrainingManifest, load_training_manifest
+from bot_core.runtime.schedulers import AutoRetrainResult, AutoRetrainScheduler
+from bot_core.security.guards import CapabilityGuardInput, USE_GLOBAL_CAPABILITY_GUARD
+
+if TYPE_CHECKING:
+    from bot_core.ai.manager import AIManager
+    from bot_core.runtime.journal import TradingDecisionJournal
 
 
 def _utc_now() -> datetime:
@@ -105,7 +111,7 @@ class LocalRetrainScheduler:
         now = _utc_now()
         self._next_run = self.cron.next_after(now - timedelta(minutes=1))
         if not self.profiles:
-            self.profiles = tuple(profile.name for profile in self.manifest.profiles)
+            self.profiles = self.manifest.list_profiles()
         for profile_name in self.profiles:
             try:
                 self.scheduler.register_profile(profile_name)
@@ -119,9 +125,13 @@ class LocalRetrainScheduler:
         cron_expression: str,
         manifest_path: Path,
         output_dir: Path,
-        ai_manager: object | None,
-        journal: object | None,
+        ai_manager: AIManager | None,
+        journal: TradingDecisionJournal | None,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
     ) -> "LocalRetrainScheduler | None":
+        ensure_ai_signals_enabled(
+            "lokalnego retreningu modeli AI", capability_guard=capability_guard
+        )
         try:
             manifest = load_training_manifest(manifest_path)
         except FileNotFoundError:
@@ -130,8 +140,8 @@ class LocalRetrainScheduler:
         scheduler = AutoRetrainScheduler(
             manifest,
             output_dir=output_dir,
-            ai_manager=ai_manager,  # type: ignore[arg-type]
-            journal=journal,  # type: ignore[arg-type]
+            ai_manager=ai_manager,
+            journal=journal,
         )
         profiles: Sequence[str] = ()
         return cls(manifest=manifest, cron=cron, scheduler=scheduler, profiles=profiles)
@@ -139,7 +149,7 @@ class LocalRetrainScheduler:
     def next_run(self) -> datetime:
         return self._next_run
 
-    def maybe_run(self, *, now: datetime | None = None) -> Sequence[Mapping[str, object]]:
+    def maybe_run(self, *, now: datetime | None = None) -> tuple[AutoRetrainResult, ...]:
         reference = now or _utc_now()
         if reference < self._next_run:
             return ()

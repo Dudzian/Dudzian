@@ -5,18 +5,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+from nacl.signing import SigningKey
+
 from bot_core.security import ui_bridge
 from bot_core.security.fingerprint import decode_secret
-from bot_core.security.license_service import LicenseSignatureError
+from bot_core.security.license_service import LicenseService
 from bot_core.security.signing import build_hmac_signature
 
 
-def _write_offline_license(base: Path, payload: dict[str, Any]) -> Path:
+def _write_offline_license(base: Path, payload: dict[str, Any], key: SigningKey) -> Path:
+    message = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     bundle = {
-        "payload_b64": base64.b64encode(
-            json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        ).decode("ascii"),
-        "signature_b64": base64.b64encode(b"dummy-signature").decode("ascii"),
+        "payload_b64": base64.b64encode(message).decode("ascii"),
+        "signature_b64": base64.b64encode(key.sign(message).signature).decode("ascii"),
     }
     path = base / "license.json"
     path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
@@ -114,7 +115,10 @@ def _write_signed_license(base: Path) -> dict[str, Path]:
 
 
 def test_dump_state_reads_profiles_and_license(monkeypatch, tmp_path):
-    monkeypatch.setenv("BOT_CORE_LICENSE_PUBLIC_KEY", "11" * 32)
+    key = SigningKey.generate()
+    monkeypatch.setenv("BOT_CORE_LICENSE_PUBLIC_KEY", key.verify_key.encode().hex())
+    monkeypatch.setattr(LicenseService, "DEFAULT_STATUS_PATH", tmp_path / "state" / "status")
+    monkeypatch.setattr(LicenseService, "DEFAULT_STATE_PATH", tmp_path / "state" / "clock")
     monkeypatch.setattr(
         "bot_core.security.license_service.HwIdProvider",
         lambda: type("DummyProvider", (), {"read": lambda self: "ABC-123"})(),
@@ -135,7 +139,7 @@ def test_dump_state_reads_profiles_and_license(monkeypatch, tmp_path):
         "seats": 3,
         "hwid": "ABC-123",
     }
-    license_path = _write_offline_license(tmp_path, license_payload)
+    license_path = _write_offline_license(tmp_path, license_payload, key)
 
     profiles_path = tmp_path / "profiles.json"
     profiles_path.write_text(
@@ -161,6 +165,7 @@ def test_dump_state_reads_profiles_and_license(monkeypatch, tmp_path):
     assert state["license"]["seats"] == 3
     assert len(state["profiles"]) == 2
     assert {p["user_id"] for p in state["profiles"]} == {"ops", "qa"}
+    assert not (tmp_path / "state").exists()
 
 
 def test_dump_state_rejects_archive_bundle_format(monkeypatch, tmp_path):
@@ -179,7 +184,9 @@ def test_dump_state_rejects_archive_bundle_format(monkeypatch, tmp_path):
     }
     bundle = {
         "payload": archive_payload,
-        "signature": {"algorithm": "HMAC-SHA384", "value": "dummy", "key_id": "lic"},
+        "signature": build_hmac_signature(
+            archive_payload, key=LICENSE_KEY, algorithm="HMAC-SHA384", key_id="lic"
+        ),
     }
     license_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
 
@@ -189,24 +196,17 @@ def test_dump_state_rejects_archive_bundle_format(monkeypatch, tmp_path):
     state = ui_bridge.dump_state(license_path=str(license_path), profiles_path=str(profiles_path))
 
     assert state["license"]["status"] == "invalid"
-    assert any("payload_b64" in error for error in state["license"]["errors"])
+    assert any("podpisu HMAC" in error for error in state["license"]["errors"])
     assert state["license"]["fingerprint"] is None
     assert state["license"]["license_id"] is None
 
 
 def test_dump_state_reports_invalid_on_corrupted_signature(monkeypatch, tmp_path):
-    class FailingVerifyKey:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            pass
-
-        def verify(self, *_args: Any, **_kwargs: Any) -> None:
-            raise LicenseSignatureError("Niepoprawny podpis")
-
-    monkeypatch.setenv("BOT_CORE_LICENSE_PUBLIC_KEY", "22" * 32)
-    monkeypatch.setattr("bot_core.security.license_service.VerifyKey", FailingVerifyKey)
-
+    key = SigningKey.generate()
+    wrong_key = SigningKey.generate()
+    monkeypatch.setenv("BOT_CORE_LICENSE_PUBLIC_KEY", key.verify_key.encode().hex())
     payload = {"license_id": "broken", "edition": "community"}
-    license_path = _write_offline_license(tmp_path, payload)
+    license_path = _write_offline_license(tmp_path, payload, wrong_key)
     profiles_path = tmp_path / "profiles.json"
     profiles_path.write_text("[]", encoding="utf-8")
 
@@ -216,6 +216,32 @@ def test_dump_state_reports_invalid_on_corrupted_signature(monkeypatch, tmp_path
     assert any("Niepoprawny" in msg for msg in state["license"]["errors"])
     assert state["license"]["revocation_reason"] is None
     assert state["license"]["revocation_revoked_at"] is None
+
+
+def test_dump_state_reports_active_for_verified_legacy(tmp_path):
+    artifacts = _write_signed_license(tmp_path)
+    profiles_path = tmp_path / "profiles.json"
+    profiles_path.write_text("[]", encoding="utf-8")
+
+    def read_summary():
+        return ui_bridge.dump_state(
+            license_path=str(artifacts["license"]),
+            profiles_path=str(profiles_path),
+            license_keys_path=str(artifacts["license_keys"]),
+            fingerprint_path=str(artifacts["fingerprint"]),
+            fingerprint_keys_path=str(artifacts["fingerprint_keys"]),
+        )["license"]
+
+    summary = read_summary()
+    assert summary["status"] == "active"
+    assert summary["license_key_id"] == "lic-test"
+
+    document = json.loads(artifacts["license"].read_text(encoding="utf-8"))
+    document["payload"]["profile"] = "live"
+    artifacts["license"].write_text(json.dumps(document), encoding="utf-8")
+    summary = read_summary()
+    assert summary["status"] == "invalid"
+    assert summary["license_id"] is None
 
 
 def test_dump_state_requires_revocation_keys(tmp_path):

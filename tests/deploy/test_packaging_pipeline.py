@@ -162,7 +162,12 @@ def test_pipeline_executes_all_steps(tmp_path: Path, monkeypatch: pytest.MonkeyP
     package_manifest = json.loads(package_result.manifest_path.read_text(encoding="utf-8"))
     assert package_manifest["metadata"]["fingerprint"] == "OEM-FP-001"
     assert package_manifest["metadata"]["channel"] == "stable"
-    assert any(artifact["type"] == "diff" for artifact in package_manifest["artifacts"])
+    delta_references = [
+        artifact["base_id"]
+        for artifact in package_manifest["artifacts"]
+        if artifact["type"] == "diff"
+    ]
+    assert delta_references == ["core-oem@1.0.0"]
     manifest_sig_path = package_result.manifest_path.parent / "manifest.sig"
     assert manifest_sig_path.exists()
 

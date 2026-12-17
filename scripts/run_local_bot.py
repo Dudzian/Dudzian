@@ -141,7 +141,8 @@ def _configure_logging(level: str) -> None:
 
 def _build_demo_ai_snapshot() -> Mapping[str, Any] | None:
     try:
-        return build_demo_ai_governor_snapshot()
+        snapshot: Mapping[str, object] = build_demo_ai_governor_snapshot()
+        return snapshot
     except Exception:  # pragma: no cover - diagnostyka pomocnicza
         _LOGGER.debug("Nie udało się zbudować snapshotu demo AI Governora", exc_info=True)
         return None
@@ -163,7 +164,8 @@ def _build_runtime_ai_governor_snapshot(
         limit = max(1, history_limit // 3)
         for mode in ("scalping", "hedge", "grid"):
             runner.run_until(mode=mode, limit=limit)
-        return runner.snapshot()
+        snapshot: Mapping[str, object] = runner.snapshot()
+        return snapshot
     except Exception:  # pragma: no cover - diagnostyka runtime
         _LOGGER.debug(
             "Nie udało się zbudować snapshotu AI Governora z kontekstu runtime", exc_info=True
@@ -788,9 +790,13 @@ def main(argv: list[str] | None = None) -> int:
                 server.stop(0.5)
             except Exception:  # pragma: no cover - defensywne
                 _LOGGER.debug("Błąd podczas zatrzymywania serwera gRPC", exc_info=True)
-        if context is not None and runtime_started:
+        if context is not None:
             try:
-                context.stop()
+                close_context = getattr(context, "close", None)
+                if callable(close_context):
+                    close_context()
+                elif runtime_started:
+                    context.stop()
             except Exception:  # pragma: no cover - defensywne
                 _LOGGER.debug("Błąd podczas zatrzymywania kontekstu runtime", exc_info=True)
 

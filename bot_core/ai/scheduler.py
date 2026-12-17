@@ -22,6 +22,7 @@ from typing import (
 )
 
 from bot_core.runtime.journal import TradingDecisionEvent, TradingDecisionJournal
+from bot_core.security.guards import CapabilityGuardInput, USE_GLOBAL_CAPABILITY_GUARD
 
 from ._license import ensure_ai_signals_enabled
 from .feature_engineering import FeatureDataset
@@ -62,11 +63,14 @@ class RetrainingScheduler:
     paused_reason: str | None = None
     persistence_path: str | Path | None = None
     event_emitter: RetrainingEventEmitter | None = None
+    capability_guard: InitVar[CapabilityGuardInput] = USE_GLOBAL_CAPABILITY_GUARD
     _persistence_enabled: bool = field(init=False, repr=False, default=False)
     _configured_interval_seconds: float = field(init=False, repr=False, default=0.0)
 
-    def __post_init__(self) -> None:
-        ensure_ai_signals_enabled("harmonogramu retreningu modeli AI")
+    def __post_init__(self, capability_guard: CapabilityGuardInput) -> None:
+        ensure_ai_signals_enabled(
+            "harmonogramu retreningu modeli AI", capability_guard=capability_guard
+        )
         self._validate_interval(self.interval)
         path = self.persistence_path or Path("audit/ai_decision/scheduler.json")
         self.persistence_path = Path(path)
@@ -556,14 +560,16 @@ class ScheduledTrainingJob:
     journal_environment: InitVar[str | None] = None
     journal_portfolio: InitVar[str | None] = None
     journal_risk_profile: InitVar[str | None] = None
+    capability_guard: InitVar[CapabilityGuardInput] = USE_GLOBAL_CAPABILITY_GUARD
 
     def __post_init__(
         self,
         journal_environment: str | None,
         journal_portfolio: str | None,
         journal_risk_profile: str | None,
+        capability_guard: CapabilityGuardInput,
     ) -> None:
-        ensure_ai_signals_enabled("zadań treningowych AI")
+        ensure_ai_signals_enabled("zadań treningowych AI", capability_guard=capability_guard)
         if not callable(self.trainer_factory):
             raise TypeError("trainer_factory musi być wywoływalny")
         if not callable(self.dataset_provider):
@@ -991,8 +997,10 @@ class ScheduledTrainingJob:
 class TrainingScheduler:
     """Prosty harmonogram zarządzający wieloma zadaniami treningowymi."""
 
-    def __init__(self) -> None:
-        ensure_ai_signals_enabled("harmonogramu treningowego AI")
+    def __init__(
+        self, *, capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD
+    ) -> None:
+        ensure_ai_signals_enabled("harmonogramu treningowego AI", capability_guard=capability_guard)
         self._jobs: dict[str, ScheduledTrainingJob] = {}
 
     def register(self, job: ScheduledTrainingJob) -> None:

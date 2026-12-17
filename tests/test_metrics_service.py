@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import hashlib
 import time
+from contextlib import contextmanager
+from threading import Event
 
 import pytest
 
@@ -18,7 +20,7 @@ trading_pb2_grpc = pytest.importorskip(
     reason="Brak wygenerowanych stubów trading_pb2_grpc",
 )
 
-pytestmark = [pytest.mark.requires_trading_stubs, pytest.mark.unstable_windows]
+pytestmark = pytest.mark.requires_trading_stubs
 
 from bot_core.config.models import ServiceTokenConfig
 from bot_core.security.tokens import build_service_token_validator
@@ -36,8 +38,41 @@ from bot_core.alerts.audit import InMemoryAlertAuditLog
 from bot_core.alerts.base import AlertRouter, AlertChannel, AlertMessage
 
 
+@contextmanager
+def _metrics_channel(server):
+    server.start()
+    try:
+        channel = grpc.insecure_channel(server.address)
+        try:
+            yield channel
+        finally:
+            channel.close()
+    finally:
+        server.stop(grace=0)
+
+
+@pytest.mark.parametrize("failure", ["create", "close"])
+def test_metrics_channel_error_stops_server(monkeypatch, failure):
+    from unittest.mock import Mock
+
+    server = Mock()
+    channel = Mock()
+    if failure == "close":
+        channel.close.side_effect = RuntimeError("close")
+    factory = Mock(return_value=channel)
+    if failure == "create":
+        factory.side_effect = RuntimeError("create")
+    monkeypatch.setattr(grpc, "insecure_channel", factory)
+    with pytest.raises(RuntimeError, match=failure):
+        with _metrics_channel(server):
+            assert failure == "close"
+    server.start.assert_called_once_with()
+    server.stop.assert_called_once_with(grace=0)
+    assert channel.close.call_count == int(failure == "close")
+
+
 @pytest.mark.timeout(5)
-def test_push_and_stream_metrics(tmp_path):
+def test_push_and_stream_metrics(tmp_path, monkeypatch):
     """Przesyłanie i strumieniowanie metryk trafia do store oraz sinków."""
 
     received_notes: list[str] = []
@@ -49,11 +84,16 @@ def test_push_and_stream_metrics(tmp_path):
             received_notes.append(copy.notes)
 
     server = MetricsServer(host="127.0.0.1", port=0, sinks=[CaptureSink()], history_size=8)
-    server.start()
-    address = server.address
+    subscribed = Event()
+    register = server.store.register
 
-    try:
-        channel = grpc.insecure_channel(address)
+    def observe_registration():
+        queue = register()
+        subscribed.set()
+        return queue
+
+    monkeypatch.setattr(server.store, "register", observe_registration)
+    with _metrics_channel(server) as channel:
         stub = trading_pb2_grpc.MetricsServiceStub(channel)
 
         snapshot = trading_pb2.MetricsSnapshot()
@@ -63,10 +103,12 @@ def test_push_and_stream_metrics(tmp_path):
         assert ack.accepted is True
 
         # Strumień najpierw powinien dostarczyć historię.
-        stream = stub.StreamMetrics(trading_pb2.MetricsRequest(include_ui_metrics=True))
+        stream = stub.StreamMetrics(trading_pb2.MetricsRequest(include_ui_metrics=True), timeout=4)
         first = next(stream)
         assert first.notes == "reduce_motion:true"
 
+        # Receiving the history does not guarantee registration for live events.
+        assert subscribed.wait(2)
         # Dodaj kolejny snapshot i upewnij się, że trafi do strumienia.
         snapshot2 = trading_pb2.MetricsSnapshot()
         snapshot2.notes = "overlay_budget"
@@ -78,8 +120,6 @@ def test_push_and_stream_metrics(tmp_path):
 
         # Sink powinien otrzymać oba wpisy.
         assert received_notes == ["reduce_motion:true", "overlay_budget"]
-    finally:
-        server.stop(grace=0)
 
 
 def test_store_enforces_history_limit():
@@ -239,7 +279,7 @@ def test_metrics_server_rbac_scopes():
 
 class _RecorderRouter(AlertRouter):
     def __init__(self) -> None:
-        self.channels = []
+        self.channels: list[AlertChannel] = []
         self.messages: list[AlertMessage] = []
 
     def register(self, channel):  # pragma: no cover - nie używamy w teście

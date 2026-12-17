@@ -865,6 +865,25 @@ jobs:
           --cov=bot_core.cha_attempt_store
           --cov-append --cov-config=.coveragerc
           --cov-report=term-missing --cov-report=xml:coverage.xml -q
+      - name: Local RPC authorization, lifecycle and telemetry contracts (serial)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          DUDZIAN_TEST_MODE: "1"
+          DUDZIAN_ALLOW_LONG_POLL: "0"
+        run: >-
+          python -m pytest -ra -p asyncio -p pytest_cov.plugin
+          tests/runtime/test_local_context_lifecycle.py
+          tests/cloud/test_cloud_service_health.py
+          tests/security/test_local_runtime_method_auth.py
+          tests/security/test_local_runtime_risk_auth.py
+          tests/runtime/test_bootstrap_rbac_fail_closed.py
+          tests/test_metrics_service.py
+          tests/test_metrics_service_security_compatibility.py
+          tests/test_metrics_cli_rbac.py
+          -m "not hardware and not destructive and not network"
+          --cov=bot_core.api.server --cov=bot_core.runtime.metrics_service
+          --cov-append --cov-branch --cov-config=.coveragerc
+          --cov-report=term-missing --cov-report=xml:coverage.xml -q
       - name: Preserve baseline branch coverage database
         run: |
           test -s .coverage

@@ -125,7 +125,7 @@ python scripts/local_orchestrator.py verify-update demo \
     --manifest var/dist/core-runtime-1.2.0-linux-x86_64/manifest.json \
     --bundle-dir var/dist/core-runtime-1.2.0-linux-x86_64 \
     --signature var/dist/core-runtime-1.2.0-linux-x86_64/manifest.sig \
-    --signing-key secrets/oem_manifest.key
+    --signing-key-file secrets/oem_manifest.key
 ```
 
 * Orchestrator wczytuje `config/core.yaml`, wykonuje `validate_license_from_config`

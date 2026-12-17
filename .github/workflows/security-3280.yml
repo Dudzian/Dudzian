@@ -1,0 +1,953 @@
+name: Security 3280 qualification
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  PROFILE_PINS: |
+    aiodns==4.0.4
+    aiohappyeyeballs==2.7.1
+    aiohttp==3.14.5
+    aiosignal==1.4.0
+    aiosqlite==0.22.1
+    annotated-doc==0.0.7
+    annotated-types==0.8.0
+    anyio==4.16.0
+    attrs==26.1.0
+    backports.tarfile==1.2.0
+    boolean.py==5.0
+    CacheControl==0.15.0
+    ccxt==4.5.64
+    certifi==2026.11.20
+    cffi==2.1.1
+    cfgv==3.5.0
+    chardet==7.7.0
+    charset-normalizer==3.5.3
+    cloudpickle==3.1.3
+    coincurve==21.0.0
+    coverage==7.18.0
+    cryptography==50.0.2
+    cyclonedx-python-lib==11.14.0
+    defusedxml==0.7.1
+    diff_cover==11.0.5
+    distlib==0.4.5
+    execnet==2.1.2
+    fastapi==0.135.1
+    filelock==4.5.1
+    frozenlist==1.8.0
+    greenlet==3.5.6
+    grpcio==1.86.0
+    grpcio-tools==1.71.2
+    h11==0.16.0
+    httpcore==1.0.9
+    httpx==0.29.0
+    hypothesis==6.173.2
+    identify==2.6.20
+    idna==3.22
+    importlib_metadata==10.2.0
+    iniconfig==2.3.1
+    jaraco.classes==3.4.0
+    jaraco.context==6.1.2
+    jaraco.functools==4.6.0
+    jeepney==0.9.0
+    Jinja2==3.1.6
+    joblib==1.6.0
+    jsonschema==4.26.0
+    jsonschema-specifications==2025.9.1
+    keyring==25.7.0
+    lazy-importer==0.1.0
+    license-expression==30.4.4
+    lightgbm==4.7.0
+    markdown-it-py==4.3.0
+    MarkupSafe==3.0.4
+    mdurl==0.1.2
+    more-itertools==11.2.1
+    msgpack==1.2.4
+    multidict==7.2.1
+    mypy==1.10.0
+    mypy_extensions==1.2.0
+    narwhals==2.31.0
+    nodeenv==1.12.0
+    numpy==2.4.6 ; python_version == "3.11"
+    packageurl-python==0.17.6
+    packaging==26.4
+    pandas==3.1.2
+    pip==26.3.1
+    pip-requirements-parser==32.0.1
+    pip_api==0.0.35
+    pip_audit==2.10.1
+    platformdirs==4.14.10
+    pluggy==1.7.0
+    pre_commit==4.7.0
+    propcache==0.5.4
+    protobuf==5.29.6
+    psycopg==3.3.10
+    psycopg-binary==3.3.10
+    py-serializable==2.2.0
+    pyarrow==26.0.1
+    pycares==5.2.1
+    pycparser==3.12
+    pydantic==2.14.4
+    pydantic_core==2.50.5
+    Pygments==2.21.0
+    PyNaCl==1.6.2
+    pyparsing==3.3.3
+    PySide6==6.10.3
+    PySide6_Addons==6.10.3
+    PySide6_Essentials==6.10.3
+    pytest==9.0.3 ; python_version == "3.11"
+    pytest-asyncio==1.5.0
+    pytest-cov==7.1.0
+    pytest-timeout==2.4.0
+    pytest-xdist==3.9.0
+    python-dateutil==4.0.0
+    python-discovery==1.9.12
+    PyYAML==6.0.4
+    referencing==0.37.0
+    requests==2.34.2
+    responses==0.26.3
+    respx==0.23.1
+    rich==15.0.0
+    rpds-py==2026.9.1
+    ruff==0.14.11
+    scipy==1.17.1 ; python_version == "3.11"
+    SecretStorage==3.5.0
+    setuptools==84.2.1
+    shiboken6==6.10.3
+    sortedcontainers==2.4.0
+    SQLAlchemy==2.1.10
+    starlette==1.10.0
+    tomli==2.5.0
+    tomli_w==1.2.0
+    types-defusedxml==0.7.0.20240218
+    types-protobuf==5.29.1.20250403
+    types-PyYAML==6.0.12.20261206
+    types-requests==2.33.0.20261030
+    typing-inspection==0.4.5
+    typing_extensions==4.16.0
+    tzdata==2026.6
+    urllib3==2.8.0
+    virtualenv==21.17.5
+    wheel==0.48.0
+    yarl==1.25.1
+    zipp==4.1.2
+    zstandard==0.25.0
+    numpy==2.5.5 ; python_version == "3.12"
+    scipy==1.18.1 ; python_version == "3.12"
+    pytest==9.2.0 ; python_version == "3.12"
+    pywin32==312 ; sys_platform == "win32"
+    pywin32-ctypes==0.2.3 ; sys_platform == "win32"
+    colorama==0.4.6 ; sys_platform == "win32"
+jobs:
+
+  regression:
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        shell: bash
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Native test libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libegl1 libgl1 libxkbcommon0 libgomp1 tzdata
+      - name: Write reviewed dependency constraints
+        shell: bash
+        run: printf '%s\n' "$PROFILE_PINS" > "$RUNNER_TEMP/constraints.txt"
+      - &install-audited
+        name: Install and audit test and quality dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install "pip==26.3.1"
+          python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" ".[dev,test,tools,codegen,quality]" types-PyYAML
+          python -m pip check
+          python -P - <<'PYTHON'
+          import importlib.metadata as md
+          import json, os, platform, re, subprocess, sys, tempfile
+          from pathlib import Path
+
+          def require(ok):
+              if not ok:
+                  raise RuntimeError("Incomplete or vulnerable installation")
+
+          def unique(pairs):
+              require(len(pairs) == len(dict(pairs)))
+              return dict(pairs)
+
+          def normalize(name):
+              require(re.fullmatch(r"[a-zA-Z0-9]+(?:[._-]+[a-zA-Z0-9]+)*", name))
+              return re.sub(r"[-_.]+", "-", name.lower())
+
+          def inventory(rows):
+              require(isinstance(rows, list) and rows)
+              result = {}
+              for row in rows:
+                  key, version = normalize(row["name"]), row["version"]
+                  require(key not in result and re.fullmatch(r"[a-zA-Z0-9._+!-]+", version))
+                  result[key] = version
+              return result
+
+          def validate(expected, report, code):
+              require(code == 0)
+              rows = json.loads(report, object_pairs_hook=unique)["dependencies"]
+              require(inventory(rows) == expected)
+              require(all("skip_reason" not in row and row["vulns"] == [] for row in rows))
+              return rows
+
+          def audit():
+              py = sys.executable
+              listing = subprocess.check_output([py, "-P", "-m", "pip", "list", "--format=json"],
+                                                cwd=os.environ["RUNNER_TEMP"])
+              actual = inventory(json.loads(listing, object_pairs_hook=unique))
+              # The checkout may contain build-time egg-info. Only compare installed metadata.
+              search = [p for p in sys.path if Path(p).resolve() != Path.cwd().resolve()]
+              installed = list(md.distributions(path=search))
+              require(actual == inventory([dict(name=d.name, version=d.version) for d in installed]))
+              require(actual["pytest"] == "9.0.3")
+              import tomllib
+              project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+              local = [d for d in installed if normalize(d.name) == "dudzian-bot"]
+              require(len(local) == 1 and local[0].name == project["name"] == "dudzian-bot")
+              require(local[0].version == project["version"])
+              origin = json.loads(local[0].read_text("direct_url.json"), object_pairs_hook=unique)
+              require(origin == {"url": Path.cwd().resolve().as_uri(), "dir_info": {}})
+              del actual["dudzian-bot"]
+              require(actual["pip-audit"] == "2.10.1")
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+                  root = Path(folder)
+                  pins = root / "external.txt"
+                  pins.write_text("".join(f"{n}=={v}\n" for n, v in sorted(actual.items())), encoding="ascii")
+                  auditor = py
+                  proc = subprocess.run([auditor, "-I", "-m", "pip_audit", "--strict", "--disable-pip",
+                                         "--no-deps", "-r", str(pins), "--format", "json"], stdout=subprocess.PIPE)
+                  rows = validate(actual, proc.stdout, proc.returncode)
+              head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).split()
+              identity = {k: os.environ[k] for k in ("GITHUB_JOB", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                                                   "RUNNER_OS", "RUNNER_ARCH")}
+              proof = dict(identity, head=head, tree=tree, platform=platform.platform(), python=sys.version,
+                           pip_check=0, pip_audit=proc.returncode, inventory=json.loads(listing), dependencies=rows)
+              print(json.dumps(proof, sort_keys=True))
+
+          if __name__ == "__main__":
+              audit()
+          PYTHON
+      - name: Prepare reviewed modules and outcome checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/security3280.txt" <<'MODULES'
+          tests/ai/test_ai_manager_degradation.py
+          tests/ai/test_inference_drift_monitor.py
+          tests/ai/test_manager.py
+          tests/ai/test_training_pipeline.py
+          tests/architecture/test_cryptohunter_identity_device_authentication_and_secrets.py
+          tests/architecture/test_desktop_dependency_authority.py
+          tests/architecture/test_m05_account_genesis_security_substrate_contract.py
+          tests/cloud/test_cloud_auth_freshness.py
+          tests/cloud/test_cloud_config_security.py
+          tests/cloud/test_cloud_final_boundaries.py
+          tests/cloud/test_cloud_metric_ownership.py
+          tests/cloud/test_cloud_native_tls.py
+          tests/cloud/test_cloud_orchestrator_health.py
+          tests/cloud/test_cloud_rpc_composition.py
+          tests/cloud/test_cloud_security_license.py
+          tests/cloud/test_cloud_service.py
+          tests/cloud/test_cloud_service_health.py
+          tests/cloud/test_cloud_stream_authorization.py
+          tests/cloud/test_cloud_transport_security.py
+          tests/cloud/test_hwid_enforcement.py
+          tests/decision/test_ai_auto_retrain.py
+          tests/decision/test_ai_pipeline.py
+          tests/deploy/test_offline_distribution.py
+          tests/deploy/test_offline_updates.py
+          tests/deploy/test_packaging_pipeline.py
+          tests/e2e/test_demo_paper.py
+          tests/e2e/test_update_flow.py
+          tests/exchanges/test_ccxt_adapter_network_guard.py
+          tests/exchanges/test_ccxt_adapters.py
+          tests/exchanges/test_ccxt_private_backend_contracts.py
+          tests/exchanges/test_ccxt_sandbox.py
+          tests/exchanges/test_exchange_manager_integration.py
+          tests/exchanges/test_rest_market_data_poller.py
+          tests/integration/exchanges/test_ccxt_binance.py
+          tests/integration/test_exchange_network_resilience.py
+          tests/integration/test_execution_router_failover.py
+          tests/observability/test_metrics_export.py
+          tests/optimization/test_optimizer.py
+          tests/runtime/test_bootstrap_adapter_registry_source.py
+          tests/runtime/test_bootstrap_ai_runtime.py
+          tests/runtime/test_bootstrap_license_validation.py
+          tests/runtime/test_bootstrap_rbac_fail_closed.py
+          tests/runtime/test_cloud_client.py
+          tests/runtime/test_cloud_flag.py
+          tests/runtime/test_cloud_handshake_deadline.py
+          tests/runtime/test_controller_import_resilience.py
+          tests/runtime/test_decision_orchestrator_runtime.py
+          tests/runtime/test_local_context_lifecycle.py
+          tests/runtime/test_market_data_service.py
+          tests/runtime/test_metrics_alerts.py
+          tests/runtime/test_optional_deps.py
+          tests/runtime/test_pipeline_capital_policy.py
+          tests/runtime/test_strategy_bootstrapper.py
+          tests/scripts/test_desktop_updater_security.py
+          tests/scripts/test_offline_packager.py
+          tests/scripts/test_run_local_bot.py
+          tests/secrets/test_offline_portal.py
+          tests/security/test_database_log_redaction.py
+          tests/security/test_file_secret_recovery.py
+          tests/security/test_license_audit.py
+          tests/security/test_license_dbus_address.py
+          tests/security/test_license_dbus_completion.py
+          tests/security/test_license_dbus_deadline.py
+          tests/security/test_license_diagnostic_keyring.py
+          tests/security/test_license_diagnostic_parser.py
+          tests/security/test_license_macos_policy.py
+          tests/security/test_license_multi_seat.py
+          tests/security/test_license_secret_storage.py
+          tests/security/test_license_validation.py
+          tests/security/test_local_runtime_method_auth.py
+          tests/security/test_local_runtime_risk_auth.py
+          tests/security/test_native_master_rotation_guard.py
+          tests/security/test_offline_license_signature_boundary.py
+          tests/security/test_secret_authority.py
+          tests/security/test_secret_store.py
+          tests/security/test_security_3280_private_entrypoints.py
+          tests/security/test_security_3280_tls_reference.py
+          tests/security/test_stage4_iteration3_publication.py
+          tests/security/test_stage4_iteration3_qt_reference.py
+          tests/security/test_stage4_iteration3_source_file.py
+          tests/security/test_stage4_iteration3_verifier.py
+          tests/strategies/test_regime_workflow.py
+          tests/strategies/test_strategy_catalog.py
+          tests/test_ai_license_gating.py
+          tests/test_auto_trader_regime_flow.py
+          tests/test_build_desktop_installer.py
+          tests/test_capability_guard.py
+          tests/test_config_validation.py
+          tests/test_database_manager_native.py
+          tests/test_decision_orchestrator.py
+          tests/test_generate_trading_stubs_script.py
+          tests/test_license_capabilities.py
+          tests/test_license_feature_gating.py
+          tests/test_local_orchestrator.py
+          tests/test_metrics_cli_rbac.py
+          tests/test_metrics_service.py
+          tests/test_metrics_service_security_compatibility.py
+          tests/test_metrics_service_tls.py
+          tests/test_observability_license_gating.py
+          tests/test_observability_server.py
+          tests/test_offline_updates.py
+          tests/test_paper_execution.py
+          tests/test_pipeline_multi_portfolio.py
+          tests/test_pipeline_paper.py
+          tests/test_pipeline_smoke_ccxt.py
+          tests/test_requirements_desktop_lock.py
+          tests/test_risk_service.py
+          tests/test_run_metrics_service_script.py
+          tests/test_runtime_bootstrap.py
+          tests/test_runtime_license_integration.py
+          tests/test_runtime_pipeline.py
+          tests/test_runtime_pipeline_offline.py
+          tests/test_security_3280_changed_types.py
+          tests/test_security_3280_iteration3.py
+          tests/test_security_3280_iteration4_history.py
+          tests/test_security_3280_iteration4_lifecycle.py
+          tests/test_security_license.py
+          tests/test_security_manager.py
+          tests/test_security_token_audit.py
+          tests/test_security_tokens.py
+          tests/test_security_ui_bridge.py
+          tests/test_stage6_preset_cli.py
+          tests/test_trading_controller.py
+          tests/test_trading_gui_license.py
+          tests/test_ui_telemetry_prometheus_exporter.py
+          tests/update/test_archive_boundary.py
+          tests/update/test_offline_cli_key_input.py
+          tests/update/test_offline_update_flow.py
+          tests/update/test_offline_updater.py
+          tests/update/test_package_import_replacement.py
+          tests/update/test_probe_contracts.py
+          tests/update/test_publication_outcomes.py
+          tests/update/test_qt_offline_update.py
+          tests/update/test_release_installation_receipts.py
+          tests/update/test_update_package_cli.py
+          tests/update/test_update_verification_key_files.py
+          MODULES
+          cat > "$RUNNER_TEMP/watch3280.py" <<'PYTHON'
+          import hashlib, json, os, socket, subprocess, sys, tempfile, time
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from defusedxml.ElementTree import parse
+          import pytest
+          from _pytest.junitxml import mangle_test_address, bin_xml_escape
+
+          def digest(value):
+              return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+          def require(condition):
+              if not condition:
+                  raise RuntimeError("Evidence mismatch")
+
+          def unique(pairs):
+              require(len(pairs) == len(dict(pairs)))
+              return dict(pairs)
+
+          def load(path):
+              return json.loads(path.read_text(), object_pairs_hook=unique)
+
+          reasons = {
+              "Network tests require RUN_NETWORK_TESTS=1 or --run-network-tests": "NETWORK_DISABLED",
+              "Synthetic fixtures use POSIX file modes": "POSIX_MODE_FIXTURE",
+              "Synthetic trusted key fixture uses POSIX permissions": "POSIX_KEY_FIXTURE",
+              "Native TLS key permissions require POSIX": "POSIX_TLS",
+              "POSIX ownership contract": "POSIX_OWNER",
+              "Win32 API simulation uses POSIX fixture descriptors": "POSIX_DESCRIPTORS",
+              "Symlink creation is unavailable": "NO_SYMLINK",
+              "directory symlinks unavailable": "NO_DIRECTORY_SYMLINK",
+              "symlinks unavailable": "NO_SYMLINK",
+              "Pełne uruchomienie jest niestabilne na Windows CI": "WINDOWS_UNSTABLE_CI",
+              "Niestabilny test na Windows (self-hosted runner); pomijany na win32, wykonywany na "
+              "pozostałych platformach.": "WINDOWS_UNSTABLE",
+              "Sink alertów telemetrii UI niedostępny": "UI_SINK_UNAVAILABLE",
+              "FIFO creation is unavailable": "NO_FIFO",
+          }
+          for module, code in (("fcntl", "NO_FCNTL"), ("jeepney", "NO_JEEPNEY"),
+                               ("secretstorage", "NO_SECRETSTORAGE")):
+              for suffix in ("", ".bus", ".bus_messages", ".wrappers", ".low_level",
+                             ".collection", ".item", ".exceptions"):
+                  reasons[f"could not import '{module}{suffix}': No module named '{module}'"] = code
+
+          # Only fixed codes leave the child. Never serialize exception text or frame data.
+          errors = {"AssertionError", "TrustedUpdateKeyError", "PublicationError",
+                    "LicenseStateTamperedError", "LicenseRollbackDetectedError",
+                    "FingerprintError", "PermissionError", "FileNotFoundError",
+                    "TimeoutError", "Empty", "KeyError", "ValueError", "OSError"}
+          stages = {function: code for code, function in (
+              ("KEY_READ", "_check_key_read"),
+              ("PACKAGE_BUILD", "_run_build"),
+              ("PACKAGE_BUILD", "_assert_build"),
+              ("PACKAGE_MANIFEST", "_check_signed_package"),
+              ("PACKAGE_VERIFY", "_check_verification"),
+              ("FIXTURE_DACL", "_restrict_to_process_user"),
+              ("NTFS_ACL", "_qualify_acl"),
+              ("NTFS_VOLUME", "_qualify_volume"),
+              ("NTFS_OBJECT", "_qualify"),
+              ("NTFS_PARENT", "pinned_directory"),
+              ("KEY_HANDLE", "_windows_key_descriptor"),
+              ("KEY_READ", "read_trusted_hmac_key"),
+              ("QT_INSTALL", "install_qt_update"),
+              ("QT_SIGNATURE", "_authenticate"),
+              ("QT_ARTIFACT", "_snapshot_artifact"),
+              ("QT_REFERENCE", "_base_identity"),
+              ("QT_BASE", "_find_base"),
+              ("QT_PREPARE", "_prepare_install"),
+              ("QT_PUBLISH", "_publish_patch"),
+              ("HISTORY_LOCK", "_history_lock"),
+              ("STATUS_WRITE", "_write_status_snapshot"),
+              ("BINDING_READ", "_read_binding_secret"),
+              ("DECRYPT", "_decrypt_license_secret"),
+              ("VERIFY_HISTORY", "_verify_history_signature"),
+              ("KEYRING", "read_existing_password"),
+              ("SPAWN", "run_history_process"),
+              ("QUEUE_OR_LOOKUP", "get"),
+              ("STATUS_READ", "_read_verified_history"),
+              ("CLOCK", "_store_effective_date"),
+          )}
+
+          acl_codes = {
+              "NTFS_ACL_" + kind + "_" + reason
+              for kind in ("FILE", "PARENT", "ANCESTOR", "UNKNOWN")
+              for reason in ("QUERY", "NO_OWNER", "NULL_DACL", "OWNER",
+                             "INHERITED_UNSUPPORTED", "EXPLICIT_UNSUPPORTED",
+                             "INHERITED_MUTATION", "EXPLICIT_MUTATION")
+          }
+
+          def diagnostic(exc):
+              name = type(exc).__name__
+              stage = "TEST"
+              for _ in range(5):
+                  if exc is None:
+                      break
+                  frame = exc.__traceback__
+                  while frame:
+                      stage = stages.get(frame.tb_frame.f_code.co_name, stage)
+                      frame = frame.tb_next
+                  if stage == "NTFS_ACL":
+                      from tests.update.windows_contracts import acl_code
+                      detail = acl_code(exc)
+                      if detail in acl_codes:
+                          stage = detail
+                          break
+                  exc = exc.__cause__ or exc.__context__
+              return [name if name in errors else "OTHER", stage]
+
+          class Watch:
+              def __init__(self):
+                  self.skips, self.failures = {}, {}
+                  self.items, self.phases, self.omitted = [], defaultdict(list), []
+
+              @pytest.hookimpl(wrapper=True)
+              def pytest_runtest_makereport(self, item, call):
+                  report = yield
+                  if report.failed and call.excinfo is not None:
+                      self.failures[digest(item.nodeid) + ":" + report.when] = diagnostic(call.excinfo.value)
+                  return report
+
+              def pytest_collectreport(self, report):
+                  if not report.passed:
+                      self.omitted.append([digest(report.nodeid), report.outcome])
+
+              def pytest_collection_finish(self, session):
+                  self.items = [item.nodeid for item in session.items]
+
+              @pytest.hookimpl(tryfirst=True)
+              def pytest_runtest_logreport(self, report):
+                  key = digest(report.nodeid)
+                  report.user_properties = [*report.user_properties, ("node_sha256", key)]
+                  outcome = report.outcome
+                  if hasattr(report, "wasxfail"):
+                      outcome = "xfail" if report.skipped else "xpass"
+                  elif report.failed and str(report.longrepr).startswith("[XPASS(strict)]"):
+                      outcome = "xpass_strict"
+                  if outcome == "skipped":
+                      detail = report.longrepr
+                      reason = detail[2].removeprefix("Skipped: ") if isinstance(detail, tuple) else ""
+                      self.skips[key + ":" + report.when] = reasons.get(reason, "REVIEW_REQUIRED")
+                  self.phases[key].append([report.when, outcome])
+
+          def child(scope, stage, tmp):
+              paths = load(tmp / "paths")
+              if scope == "ccxt":
+                  import ccxt
+                  from importlib.metadata import distribution
+                  require(ccxt.__version__ == "4.5.64")
+                  require(Path(ccxt.__file__).resolve().is_relative_to(
+                      Path(distribution("ccxt").locate_file("ccxt")).resolve()))
+                  def deny(*args, **kwargs):
+                      raise AssertionError("Only offline mocks allowed")
+                  socket.socket.connect = socket.socket.connect_ex = deny
+              if scope == "router":
+                  os.environ.pop("DUDZIAN_TEST_MODE", None)
+              if scope == "warsaw":
+                  os.environ["TZ"] = "Europe/Warsaw"
+                  time.tzset()
+                  require(time.localtime(1751328000).tm_hour == 2)
+              elif sys.platform == "linux":
+                  require(time.localtime(1751328000).tm_hour == 0)
+              sys.path.insert(0, str(Path.cwd()))
+              os.environ["PYTHONPATH"] = str(Path.cwd())
+              watch = Watch()
+              flags = ["--collect-only"] if stage == "collect" else ["--junitxml=" + str(tmp / "raw.xml")]
+              code = pytest.main(["-q", "--tb=no", "-p", "no:cacheprovider", *flags, *paths], plugins=[watch])
+              (tmp / stage).write_text(json.dumps([watch.items, watch.phases, watch.omitted]))
+              if stage == "run":
+                  (tmp / "skips").write_text(json.dumps(watch.skips))
+                  (tmp / "failures").write_text(json.dumps(watch.failures))
+              return int(code)
+
+          def compare(tmp, paths, output, scope):
+              selected, _, missing = load(tmp / "collect")
+              items, events, omitted = load(tmp / "run")
+              require(all(len(k) == 64 and set(k) <= set("0123456789abcdef") and status in ("failed", "skipped")
+                          for k, status in missing + omitted))
+              modules = {digest(n): digest(n.split("::")[0]) for n in items}
+              expected_modules = {digest(p) for p in paths}
+              absent = sorted(expected_modules - set(modules.values()))
+              extra = sorted(set(modules.values()) - expected_modules)
+              skips = load(tmp / "skips")
+              require(isinstance(skips, dict) and set(skips.values()) <= {*reasons.values(), "REVIEW_REQUIRED"})
+              require(skips.keys() == {k + ":" + p for k, phases in events.items()
+                                        for p, status in phases if status == "skipped"})
+              failures = load(tmp / "failures")
+              require(isinstance(failures, dict))
+              failed = {k + ":" + p for k, phases in events.items()
+                        for p, status in phases if status == "failed"}
+              require(failures.keys() <= failed)
+              require(all(isinstance(pair, list) and len(pair) == 2 and
+                          pair[0] in errors | {"OTHER"} and pair[1] in {*stages.values(), *acl_codes, "TEST"}
+                          for pair in failures.values()))
+              names = {digest(n): n for n in items}
+              counts = Counter()
+              if missing or omitted or Counter(selected) != Counter(items):
+                  # Preserve only IDs and fixed codes, even when collection cannot qualify.
+                  delta = dict(collect=sorted(map(digest, selected)), run=sorted(map(digest, items)),
+                               exceptions=missing + omitted, status="COLLECTION_REVIEW_REQUIRED")
+                  (output / (scope + "-collection.json")).write_text(json.dumps(delta))
+              require(items and len(names) == len(items) and Counter(selected) == Counter(items))
+              require(names.keys() == events.keys())
+              xml = parse(tmp / "raw.xml", forbid_dtd=True).getroot()
+              require(xml.tag == "testsuites" and len(xml) == 1 and xml[0].tag == "testsuite")
+              raw = xml[0]
+              require(all(t.tag == "testcase" for t in raw))
+              results = defaultdict(list)
+              copies = Counter()
+              for case in raw:
+                  props = case.findall("./properties/property[@name='node_sha256']")
+                  require(len(props) == 1)
+                  key = props[0].get("value")
+                  parts = mangle_test_address(names[key])
+                  require(case.get("classname") == ".".join(parts[:-1]))
+                  require(case.get("name") == bin_xml_escape(parts[-1]))
+                  results[key].append([n.tag for n in case if n.tag != "properties"])
+                  copies[key] += 1
+              require(results.keys() == names.keys())
+              suite = ET.Element("testsuite", name=scope, tests=str(len(names)))
+              passed_calls = double_failures = 0
+              for key, phases in events.items():
+                  sequence = [p for p, status in phases]
+                  require(sequence == (["setup", "call", "teardown"] if phases[0][1] == "passed"
+                                       else ["setup", "teardown"]))
+                  expected = []
+                  for phase, status in phases:
+                      require(status in ("passed", "failed", "skipped", "xfail", "xpass", "xpass_strict"))
+                      counts[status] += 1
+                      passed_calls += int(phase == "call" and status in ("passed", "xpass"))
+                      if status in ("failed", "xpass_strict"):
+                          expected.append("failure" if phase == "call" else "error")
+                      if status in ("skipped", "xfail"):
+                          expected.append("skipped")
+                  double = expected == ["failure", "error"]
+                  double_failures += int(double)
+                  require(copies[key] == 1 + int(double))
+                  require(results[key] == ([["failure"], ["error"]] if double else [expected]))
+                  case = ET.SubElement(suite, "testcase", classname=scope, name=key)
+                  for tag in expected:
+                      ET.SubElement(case, tag)
+              for tag in ("error", "failure", "skipped"):
+                  field = tag if tag == "skipped" else tag + "s"
+                  suite.set(field, str(len(list(suite.iter(tag)))))
+                  require(raw.get(field) == suite.get(field))
+              # pytest counts a passed call even if teardown fails, but counts a
+              # failed call plus failed teardown as a single test across two cases.
+              outcomes = sum(int(suite.get(k)) for k in ("failures", "errors", "skipped"))
+              require(raw.get("tests") == str(passed_calls + outcomes - double_failures))
+              ET.ElementTree(suite).write(output / (scope + ".xml"), encoding="utf-8")
+              windows = sys.platform == "win32"
+              info = dict(phases=events, empty_modules=absent, extra_modules=extra, modules=modules,
+                          expected_modules=sorted(expected_modules), skips=skips, failures=failures,
+                          qualification="REVIEW_REQUIRED" if windows else "CHECK_LINUX_GATES",
+                          collection_exceptions=missing + omitted)
+              (output / (scope + ".json")).write_text(json.dumps(info, sort_keys=True))
+              print(scope, "items", len(names), "phase counts", dict(counts), "empty", len(absent))
+              require(not missing and not omitted and not absent and not extra)
+              require(not any(counts[x] for x in ("failed", "xfail", "xpass", "xpass_strict")))
+              if scope != "main":
+                  require(not counts["skipped"])
+              if windows:
+                  print("::warning::Windows REVIEW_REQUIRED: compare per-module IDs with reviewed scope. "
+                        "Resolve every missing/extra ID and SKIP before qualification.")
+                  require("REVIEW_REQUIRED" not in skips.values())
+              if sys.platform == "linux":
+                  # Reviewed Linux collection. Order may vary, membership may not.
+                  expected_ids = {
+                      "ccxt": "ee92dd694a07fdda384de5f7ba08f3850af143d75e995657a253bcba43d9083e",
+                      "main": "e9cfd943bcc5eba2ab97cf6fcc09dda09fc035c7fa77ef07732ff4379de40bd0",
+                      "router": "2bd825c6b31ccefbd6d768216d15b3594dcbe0485f97a4d8be81f79fbb01ed23",
+                      "utc": "3cee0582d6c88152776324091c62526d5425efa0ca3d6e383099eacf519ef254",
+                      "warsaw": "3cee0582d6c88152776324091c62526d5425efa0ca3d6e383099eacf519ef254"
+                  }
+                  require(digest("".join(sorted(names))) == expected_ids[scope])
+                  known = {
+                      "tests/integration/test_exchange_network_resilience.py::test_binance_spot_adapter_reports_network_errors",
+                      "tests/test_metrics_service.py::test_build_metrics_server_enables_ui_alert_sink",
+                  }
+                  require(all(names[k] in known for k, v in events.items() if any(s == "skipped" for _, s in v)))
+
+          def main():
+              root = Path(os.environ["RUNNER_TEMP"])
+              output = root / "safe3280"
+              output.mkdir()
+              modules = (root / "security3280.txt").read_text().splitlines()
+              require(len(modules) == len(set(modules)) == 136 and all(Path(m).is_file() for m in modules))
+              windows = os.environ["RUNNER_OS"] == "Windows"
+              require((sys.platform == "win32" and sys.maxsize > 2**32) if windows else sys.platform == "linux")
+              if windows:
+                  import win32file, win32security
+                  require(os.name == "nt" and os.environ.get("RUNNER_ARCH") == "X64")
+              groups = {"ccxt": ["tests/integration/exchanges/test_ccxt_binance.py"],
+                        "router": ["tests/integration/test_execution_router_failover.py"],
+                        "utc": ["tests/test_security_license.py", "tests/test_security_3280_iteration4_history.py"]}
+              separate = {m for paths in groups.values() for m in paths}
+              require(separate <= set(modules))
+              groups["main"] = [m for m in modules if m not in separate]
+              if not windows:
+                  groups["warsaw"] = groups["utc"]
+              bad = False
+              for scope, paths in groups.items():
+                  try:
+                      # Use the account temp hierarchy on NT, as in the broad Windows job.
+                      # Keep each group isolated and leave all inherited ACLs untouched.
+                      with tempfile.TemporaryDirectory(dir=None if windows else root) as folder:
+                          tmp = Path(folder)
+                          (tmp / "paths").write_text(json.dumps(paths))
+                          codes = []
+                          for stage in ("collect", "run"):
+                              proc = subprocess.run([sys.executable, "-I", __file__, scope, stage, folder],
+                                  env=dict(os.environ, TMPDIR=folder, TEMP=folder, TMP=folder),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                              codes.append(proc.returncode)
+                          print(scope, "collection and run exits", codes, flush=True)
+                          compare(tmp, paths, output, scope)
+                          require(codes == [0, 0])
+                  except Exception:
+                      print(scope, "failed validation", flush=True)
+                      bad = True
+              return int(bad)
+
+          if __name__ == "__main__":
+              if len(sys.argv) == 4:
+                  raise SystemExit(child(sys.argv[1], sys.argv[2], Path(sys.argv[3])))
+              raise SystemExit(main())
+          PYTHON
+      - name: Collect and execute offline regressions with separate license history checks
+        env:
+          DUDZIAN_TEST_MODE: '1'
+          DUDZIAN_ALLOW_LONG_POLL: '0'
+          ALLOW_NETWORK_TESTS: '0'
+          RUN_NETWORK_TESTS: '0'
+          QT_QPA_PLATFORM: offscreen
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          TZ: UTC
+          PYTHONUTF8: '1'
+        shell: bash
+        run: |
+          status=0
+          python -X utf8 -I "$RUNNER_TEMP/watch3280.py" || status=1
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -X utf8 -m tests.update.windows_contracts || status=1
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security3280-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/safe3280/*.xml
+            ${{ runner.temp }}/safe3280/*.json
+          if-no-files-found: error
+          retention-days: 3
+
+  types-and-format:
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        shell: bash
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Write reviewed dependency constraints
+        shell: bash
+        run: printf '%s\n' "$PROFILE_PINS" > "$RUNNER_TEMP/constraints.txt"
+      - *install-audited
+      - run: python -m pre_commit run ruff-format --all-files
+      - run: git diff --exit-code HEAD && git diff --cached --exit-code
+      - name: Run unchanged canonical type checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/quality/check_security_3280_changed_types.py 1bf0da2bf74c0b8fbde7e5af2c751667ae924683 | tee "$RUNNER_TEMP/types.txt"
+          grep -Fx 'Changed Python modules remaining in HEAD: 169' "$RUNNER_TEMP/types.txt"
+          for n in 440 168 1; do
+            test "$(grep -Ec "^Success: no issues found in $n source files?$" "$RUNNER_TEMP/types.txt")" -eq 2
+          done
+
+  npm-audits:
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        shell: bash
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+      - id: install
+        working-directory: ui/desktop
+        run: npm ci
+      - working-directory: ui/desktop
+        run: npm audit
+      - if: "!cancelled() && steps.install.outcome == 'success'"
+        working-directory: ui/desktop
+        run: npm audit --omit=dev
+      - if: "!cancelled() && steps.install.outcome == 'success'"
+        working-directory: ui/desktop
+        run: git diff --exit-code HEAD -- package.json package-lock.json
+      - working-directory: ui/desktop
+        run: npm run test:desktop-build
+      - working-directory: ui/desktop
+        run: npm run test:forms
+      - working-directory: ui/desktop
+        run: npx --no-install playwright install --with-deps chromium
+      - working-directory: ui/desktop
+        run: npm run test:e2e
+
+  installed-profiles:
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {profile: desktop, python: '3.11'}
+          - {profile: runtime, python: '3.12'}
+          - {profile: dev, python: '3.12'}
+          - {profile: full, python: '3.12'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        shell: bash
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$BASE" = 1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          test "$(git show -s --format=%P HEAD)" = "$R4"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$SOURCE")"
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Write reviewed dependency constraints
+        shell: bash
+        run: printf '%s\n' "$PROFILE_PINS" > "$RUNNER_TEMP/constraints.txt"
+      - name: Check installed dependencies against their actual inventory
+        shell: bash
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          python -m pip install "pip-audit==2.10.1"
+          python -m venv "$RUNNER_TEMP/profile"
+          exe="$RUNNER_TEMP/profile/bin/python"
+          if [[ "$PROFILE" == desktop ]]; then
+            lock=deploy/packaging/requirements-desktop.lock
+            "$exe" scripts/ci/bootstrap_locked_pip.py "$lock"
+            "$exe" scripts/ci/validate_locked_resolution.py "$lock"
+            "$exe" -m pip install --no-deps -r "$lock"
+          else
+            # Resolve all declared dependencies without submitting the local project to PyPI.
+            python - <<'PYTHON' > "$RUNNER_TEMP/requirements.txt"
+          from pathlib import Path
+          import os
+          from scripts.ci.bootstrap_dependency import project_requirements
+          extras = {"runtime": (), "dev": ("dev",), "full": ("dev", "test", "tools")}
+          print(*project_requirements(Path("pyproject.toml"), extras[os.environ["PROFILE"]]), sep="\n")
+          PYTHON
+            "$exe" -m pip install "pip==26.3.1"
+            "$exe" -m pip install -c "$RUNNER_TEMP/constraints.txt" -r "$RUNNER_TEMP/requirements.txt"
+          fi
+          "$exe" -m pip check
+          "$exe" -m pip list --format=json > "$RUNNER_TEMP/installed-list.json"
+          site=$("$exe" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          python -m pip_audit --strict --path "$site" --format json --output "$RUNNER_TEMP/installed.json"
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          from packaging.utils import canonicalize_name
+          root = Path(os.environ["RUNNER_TEMP"])
+          actual = json.loads((root / "installed-list.json").read_text())
+          audit = json.loads((root / "installed.json").read_text())["dependencies"]
+          def pairs(rows):
+              return sorted((canonicalize_name(row["name"]), row["version"]) for row in rows)
+          if not actual or pairs(actual) != pairs(audit) or any(row["vulns"] for row in audit):
+              raise SystemExit("Incomplete or vulnerable installation")
+          versions = dict(pairs(actual))
+          if versions.get("ccxt") != "4.5.64" or "orjson" in versions:
+              raise SystemExit("Unexpected parser dependency")
+          print("Audited installed packages:", len(audit))
+          PYTHON
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: security3280-installed-${{ matrix.profile }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/installed-list.json
+            ${{ runner.temp }}/installed.json
+          if-no-files-found: error
+          retention-days: 3

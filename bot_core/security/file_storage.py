@@ -9,10 +9,15 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Dict
 
 from bot_core.security.base import SecretStorage, SecretStorageError
+
+MAX_SECRET_BACKUP_BYTES = 1024 * 1024
+MAX_PBKDF2_ITERATIONS = 1_000_000
+_BACKUP_READ_CHUNK_BYTES = 64 * 1024
+_DEFAULT_PBKDF2_ITERATIONS = 390_000
 
 try:  # pragma: no cover - zależne od środowiska CI
     from cryptography.fernet import Fernet, InvalidToken
@@ -24,7 +29,51 @@ else:
     _FERNET_IMPORT_ERROR = None
 
 
-def _derive_key(passphrase: str, salt: bytes, *, iterations: int = 390_000) -> bytes:
+def _check_backup_size(size: int) -> None:
+    if size > MAX_SECRET_BACKUP_BYTES:
+        raise SecretStorageError(
+            f"Kopia zapasowa magazynu sekretów przekracza limit {MAX_SECRET_BACKUP_BYTES} bajtów."
+        )
+
+
+def read_secret_backup(path: Path) -> bytes:
+    """Read a backup up to the recovery limit, plus one byte to detect overflow."""
+
+    data = bytearray()
+    with path.open("rb", buffering=0) as handle:
+        while chunk := handle.read(
+            min(_BACKUP_READ_CHUNK_BYTES, MAX_SECRET_BACKUP_BYTES + 1 - len(data))
+        ):
+            data.extend(chunk)
+            _check_backup_size(len(data))
+    return bytes(data)
+
+
+def validate_pbkdf2_iterations(iterations: object) -> int:
+    """Enforce the cost bound for an integer PBKDF2 work factor."""
+
+    if type(iterations) is not int or not 1 <= iterations <= MAX_PBKDF2_ITERATIONS:
+        raise SecretStorageError(
+            f"Liczba iteracji PBKDF2 musi być liczbą całkowitą od 1 do {MAX_PBKDF2_ITERATIONS}."
+        )
+    return iterations
+
+
+def _stored_iterations(value: object, default: int) -> int:
+    # Legacy documents can omit the field, use null or contain decimal text.
+    if value is None:
+        value = default
+    elif isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            raise SecretStorageError("Pole 'iterations' PBKDF2 jest niepoprawne.") from None
+    return validate_pbkdf2_iterations(value)
+
+
+def _derive_key(
+    passphrase: str, salt: bytes, *, iterations: int = _DEFAULT_PBKDF2_ITERATIONS
+) -> bytes:
     """Wyprowadza klucz symetryczny z hasła użytkownika."""
 
     key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iterations, dklen=32)
@@ -39,7 +88,7 @@ class EncryptedFileSecretStorage(SecretStorage):
         path: str | os.PathLike[str],
         passphrase: str,
         *,
-        iterations: int = 390_000,
+        iterations: int = _DEFAULT_PBKDF2_ITERATIONS,
     ) -> None:
         if _FERNET_IMPORT_ERROR is not None:
             raise SecretStorageError(
@@ -54,7 +103,6 @@ class EncryptedFileSecretStorage(SecretStorage):
         self._salt: bytes | None = None
         self._fernet: Fernet | None = None
 
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._load_or_initialize()
 
     # ------------------------------------------------------------------
@@ -82,44 +130,81 @@ class EncryptedFileSecretStorage(SecretStorage):
     def export_backup(self) -> str:
         payload = self._build_payload()
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        return base64.b64encode(encoded.encode("utf-8")).decode("ascii")
+        backup = base64.b64encode(encoded.encode("utf-8"))
+        _check_backup_size(len(backup))
+        return backup.decode("ascii")
 
     @classmethod
     def recover_from_backup(
         cls,
         path: str | os.PathLike[str],
         passphrase: str,
-        backup: str,
+        backup: str | bytes,
     ) -> "EncryptedFileSecretStorage":
-        raw = backup.strip()
+        # Each UTF-8 code point occupies at least one byte. Check the length
+        # before allocating a UTF-8 buffer for a programmatic str input.
+        _check_backup_size(len(backup))
         try:
-            decoded = base64.b64decode(raw)
-        except (ValueError, binascii.Error):
-            decoded = raw.encode("utf-8")
+            if isinstance(backup, str):
+                _check_backup_size(len(backup.encode("utf-8")))
+                raw = backup.strip()
+            else:
+                raw = backup.decode("utf-8").strip()
+        except UnicodeError:
+            raise SecretStorageError(
+                "Kopia zapasowa magazynu sekretów wymaga kodowania UTF-8."
+            ) from None
+
         try:
-            payload = json.loads(decoded.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if raw.startswith("{"):
+                payload = json.loads(raw)
+            else:
+                try:
+                    decoded = base64.b64decode(raw)
+                except (ValueError, binascii.Error):
+                    decoded = raw.encode("utf-8")
+                payload = json.loads(decoded.decode("utf-8"))
+        except (ValueError, RecursionError):
             raise SecretStorageError(
                 "Nie udało się zdekodować zapasowego magazynu sekretów."
-            ) from exc
+            ) from None
         if not isinstance(payload, dict):
             raise SecretStorageError("Backup magazynu sekretów musi być obiektem JSON.")
+        _stored_iterations(payload.get("iterations"), _DEFAULT_PBKDF2_ITERATIONS)
 
-        target = Path(path).expanduser().resolve()
+        # Keep the final component unresolved: replacement must never follow a
+        # caller-supplied symlink to another file.
+        target = Path(path).expanduser().absolute()
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.with_suffix(target.suffix + ".tmp")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, target)
-        return cls(target, passphrase)
+        if target.is_symlink():
+            raise SecretStorageError("Docelowy magazyn sekretów nie może być dowiązaniem.")
+
+        # Authenticate in a private directory on the target filesystem. A failed
+        # password, malformed document or failed replacement leaves the existing
+        # vault untouched and removes the candidate automatically.
+        with TemporaryDirectory(prefix=".secret-recovery-", dir=target.parent) as staging:
+            with NamedTemporaryFile("w", dir=staging, delete=False, encoding="utf-8") as candidate:
+                try:
+                    json.dump(payload, candidate, ensure_ascii=False, separators=(",", ":"))
+                except (UnicodeError, RecursionError):
+                    raise SecretStorageError(
+                        "Kopia zapasowa magazynu sekretów jest niepoprawna."
+                    ) from None
+                candidate.flush()
+                os.fsync(candidate.fileno())
+            try:
+                restored = cls(candidate.name, passphrase)
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                raise SecretStorageError(
+                    "Kopia zapasowa magazynu sekretów jest niepoprawna."
+                ) from exc
+            os.replace(candidate.name, target)
+            restored._path = target
+            return restored
 
     def rotate_passphrase(self, new_passphrase: str, *, iterations: int | None = None) -> None:
         if iterations is not None:
-            if iterations <= 0:
-                raise SecretStorageError("Liczba iteracji PBKDF2 musi być dodatnia.")
-            self._iterations = iterations
+            self._iterations = validate_pbkdf2_iterations(iterations)
         self._passphrase = new_passphrase
         self._salt = os.urandom(16)
         key = _derive_key(self._passphrase, self._salt, iterations=self._iterations)
@@ -133,6 +218,8 @@ class EncryptedFileSecretStorage(SecretStorage):
 
     def _load_or_initialize(self) -> None:
         if not self._path.exists():
+            self._iterations = validate_pbkdf2_iterations(self._iterations)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._salt = os.urandom(16)
             key = _derive_key(self._passphrase, self._salt, iterations=self._iterations)
             self._fernet = Fernet(key)
@@ -143,35 +230,24 @@ class EncryptedFileSecretStorage(SecretStorage):
         with self._path.open("r", encoding="utf-8") as handle:
             try:
                 payload = json.load(handle)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError):
                 raise SecretStorageError(
                     "Plik magazynu sekretów jest uszkodzony. Usuń go ręcznie i zapisz sekrety ponownie."
-                ) from exc
+                ) from None
 
-        try:
-            salt_b64 = payload["salt"]
-            ciphertext_b64 = payload["ciphertext"]
-        except KeyError as exc:
+        if not isinstance(payload, dict) or "salt" not in payload or "ciphertext" not in payload:
             raise SecretStorageError(
                 "Plik magazynu sekretów ma niepoprawną strukturę. Usuń go i zainicjalizuj ponownie."
-            ) from exc
+            )
+        self._iterations = _stored_iterations(payload.get("iterations"), self._iterations)
 
         try:
-            self._salt = base64.b64decode(salt_b64)
-            ciphertext = base64.b64decode(ciphertext_b64)
-        except (TypeError, ValueError) as exc:
+            self._salt = base64.b64decode(payload["salt"])
+            ciphertext = base64.b64decode(payload["ciphertext"])
+        except (TypeError, ValueError):
             raise SecretStorageError(
                 "Nie udało się odczytać danych z pliku magazynu sekretów."
-            ) from exc
-
-        iterations_value = payload.get("iterations")
-        if iterations_value is not None:
-            try:
-                self._iterations = int(iterations_value)
-            except (TypeError, ValueError) as exc:
-                raise SecretStorageError(
-                    "Pole 'iterations' w magazynie sekretów jest niepoprawne."
-                ) from exc
+            ) from None
 
         key = _derive_key(self._passphrase, self._salt, iterations=self._iterations)
         self._fernet = Fernet(key)
@@ -235,4 +311,10 @@ class EncryptedFileSecretStorage(SecretStorage):
             pass
 
 
-__all__ = ["EncryptedFileSecretStorage"]
+__all__ = [
+    "EncryptedFileSecretStorage",
+    "MAX_PBKDF2_ITERATIONS",
+    "MAX_SECRET_BACKUP_BYTES",
+    "read_secret_backup",
+    "validate_pbkdf2_iterations",
+]

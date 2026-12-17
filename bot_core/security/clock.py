@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable
 
 LOGGER = logging.getLogger(__name__)
+
+
+class LicenseClockStateError(RuntimeError):
+    """Istniejący stan zegara licencji jest niedostępny lub nieprawidłowy."""
 
 
 class ClockService:
@@ -43,7 +49,16 @@ class ClockService:
         document: dict[str, object] = {"last_seen_date": value.isoformat()}
         if license_id:
             document["license_id"] = license_id
-        path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+        handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        temporary = Path(handle.name)
+        try:
+            with handle:
+                json.dump(document, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def reset(self) -> None:
         """Czyści zapamiętany stan (przydatne w testach)."""
@@ -55,22 +70,31 @@ class ClockService:
 
     def _load_last_seen(self, license_id: str | None) -> date | None:
         path = self._state_path
-        if not path.exists():
-            return None
         try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            LOGGER.warning("Plik stanu licencji ma niepoprawny format – ignoruję.")
+            document: object = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            if path.is_symlink():
+                raise LicenseClockStateError(
+                    "Nie udało się odczytać stanu zegara licencji."
+                ) from exc
             return None
-        if license_id and document.get("license_id") not in (None, license_id):
-            return None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LicenseClockStateError("Nie udało się odczytać stanu zegara licencji.") from exc
+        if not isinstance(document, dict):
+            raise LicenseClockStateError("Nieprawidłowy format stanu zegara licencji.")
         date_str = document.get("last_seen_date")
-        if not isinstance(date_str, str):
-            return None
+        stored_license_id = document.get("license_id")
+        if not isinstance(date_str, str) or (
+            stored_license_id is not None and not isinstance(stored_license_id, str)
+        ):
+            raise LicenseClockStateError("Nieprawidłowy format stanu zegara licencji.")
         try:
-            return datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
+            last_seen = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise LicenseClockStateError("Nieprawidłowa data stanu zegara licencji.") from exc
+        if license_id and stored_license_id not in (None, license_id):
             return None
+        return last_seen
 
 
-__all__ = ["ClockService"]
+__all__ = ["ClockService", "LicenseClockStateError"]

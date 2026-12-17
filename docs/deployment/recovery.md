@@ -34,7 +34,7 @@ aktualizacji.
        --manifest /media/usb/core-runtime-1.2.0-linux-x86_64/manifest.json \
        --bundle-dir /media/usb/core-runtime-1.2.0-linux-x86_64 \
        --signature /media/usb/core-runtime-1.2.0-linux-x86_64/manifest.sig \
-       --signing-key secrets/oem_manifest.key
+       --signing-key-file secrets/oem_manifest.key
    ```
 2. Jeśli weryfikacja zakończy się błędem, zablokuj wdrożenie i powiadom zespół
    bezpieczeństwa. W logach (`logs/update_verification.jsonl`) zapisz wynik wraz

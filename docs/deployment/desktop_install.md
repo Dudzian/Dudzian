@@ -57,8 +57,8 @@ oraz symulatora paper trading – podczas budowania paczki zweryfikuj, że
        --version 1.2.0 \
        --platform linux \
        --runtime desktop \
-       --base-id bot-suite-1.1.0 \
-       --signing-key update=hex:8899aabb \
+       --base-id bot-suite@1.1.0 \
+       --signing-key-file /chroniony/update-hmac.key --signing-key-id update \
        --metadata changelog="\"UI redesign\""
    ```
    Skrypt tworzy katalog z manifestem aktualizacji, pełnym archiwum nowej wersji oraz opcjonalną łatką różnicową. Manifest jest automatycznie weryfikowany funkcją `verify_update_bundle`.
@@ -66,7 +66,8 @@ oraz symulatora paper trading – podczas budowania paczki zweryfikuj, że
 ## 4. Aktualizacja z użyciem pakietu offline
 
 1. Skopiuj wygenerowany katalog pakietu na hosta docelowego.
-2. Uruchom istniejący updater (np. `scripts/desktop_updater.py`) wskazując manifest `manifest.json` z pakietu.
+2. Uruchom updater z manifestem, podpisem i przekierowanym kluczem zgodnie
+   z [instrukcją aktualizacji OEM](desktop_installer.md#aktualizacje-w-terenie).
 3. Updater pobierze informacje o usuwanych plikach (`deleted_files.json`), wgra nowe artefakty i zaktualizuje manifest integralności.
 4. Po aktualizacji uruchom aplikację w trybie paper trading i wykonaj szybki test (np. dostępny w UI lub przez CLI `run_paper_smoke_ci.py`), aby potwierdzić działanie licencji i modułów giełdowych.
 
@@ -75,7 +76,7 @@ oraz symulatora paper trading – podczas budowania paczki zweryfikuj, że
 | Problem | Rozwiązanie |
 | --- | --- |
 | Błąd `DesktopBuildError: Katalog runtime ... nie istnieje` | Zweryfikuj ścieżkę przekazaną w `--runtime-dir`; skrypt wymaga gotowego katalogu z binarkami. |
-| Weryfikacja pakietu aktualizacji nie powiodła się (`verify_update_bundle`) | Sprawdź, czy używasz tego samego klucza HMAC, którym podpisano manifest (`--signing-key`). |
+| Weryfikacja pakietu aktualizacji nie powiodła się (`verify_update_bundle`) | Sprawdź, czy używasz tego samego klucza HMAC, którym podpisano manifest (u producenta `--signing-key-file`). |
 | Licencja oznaczona jako nieaktywna po instalacji | Upewnij się, że fingerprint hosta odpowiada wartości użytej podczas budowy pakietu (`--license-fingerprint`). W razie zmiany sprzętu należy wygenerować nowy magazyn licencyjny. |
 
 Dokument można rozszerzać o specyficzne procedury OEM, np. dystrybucję paczek przez nośniki szyfrowane lub integrację z wewnętrznym systemem helpdesk.

@@ -19,22 +19,49 @@ CLI.
 
 ## Integracja runtime
 
-`bot_core/runtime/bootstrap.py` wczytuje licencję offline, jeżeli zdefiniowano
-zmienne środowiskowe:
+Gdy obie zmienne `BOT_CORE_LICENSE_PATH` i `BOT_CORE_LICENSE_PUBLIC_KEY` są
+nieobecne w środowisku procesu, `bot_core/runtime/bootstrap.py` stosuje
+dotychczasowe wymagania i kontrole licencji OEM. Obecność choć jednej z tych
+zmiennych, także z pustą wartością, oznacza, że licencja offline jest wymagana
+przy starcie. Ustaw obie zmienne, podając ścieżkę pakietu i publiczny klucz
+Ed25519 w zapisie hex.
 
 ```bash
 export BOT_CORE_LICENSE_PATH=/opt/dudzian/licenses/acme.lic
-export BOT_CORE_LICENSE_PUBLIC_KEY=0123ABCD...
+export BOT_CORE_LICENSE_PUBLIC_KEY='<publiczny_klucz_ed25519_hex>'
 ```
 
+Gdy licencja offline jest wymagana, start chronionego runtime'u zależy od
+kompletnej i poprawnej konfiguracji, pozytywnej weryfikacji podpisanego pakietu
+i aktywnego `CapabilityGuard`. Brak pliku,
+nieprawidłowy klucz lub podpis, uszkodzony lub wygasły pakiet, niezgodność HWID,
+wykryty rollback, błąd weryfikatora albo niemożność egzekwowania uprawnień
+powodują odmowę startu. Wygaśnięcie aktywnej licencji próbnej ustala się według
+efektywnej daty licencji. Brak opcjonalnego `trial.expires_at` oznacza próbę
+bez wskazanego terminu. Pole podane dla aktywnej próby musi zawierać prawidłową
+datę. Koniec okresu utrzymania podlega dotychczasowym
+ograniczeniom funkcji wymagających aktywnego utrzymania. Dopuszczone ostrzeżenia
+mogą towarzyszyć poprawnej weryfikacji i startowi z aktywnym strażnikiem.
+Operator może wykonywać dotychczasowe czynności diagnostyczne i administracyjne
+poza chronionym runtime'em, bez nadawania uprawnień.
+
+Przy pełnym starcie Cloud klucz w `BOT_CORE_LICENSE_PUBLIC_KEY` wymaga również
+`BOT_CORE_LICENSE_PATH` dla bootstrapu. Tryb diagnostyczny `--ci-smoke`
+weryfikuje podpisaną flagę Cloud i kończy działanie bez uruchamiania runtime'u.
+
 Po pozytywnej weryfikacji `LicenseValidationResult.capabilities` zawiera
-przetworzone uprawnienia. Moduły i launchery mogą korzystać z
-`CapabilityGuard`, aby egzekwować dostęp do giełd, strategii, czy limitów
-instancji. `ClockService` utrwala ostatnią datę użycia licencji, dzięki czemu
+przetworzone uprawnienia. `CapabilityGuard` egzekwuje dostęp do giełd, strategii
+i limity instancji. `ClockService` utrwala ostatnią datę użycia licencji, dzięki czemu
 cofnięcie zegara systemowego nie przywróci wygasłych uprawnień, a
 `HwIdProvider` dopasowuje pole `hwid` z payloadu do lokalnego fingerprintu
-hosta. Migawka licencji (edycja, moduły, status trial/maintenance, skrót
-payloadu) jest zapisywana w `var/security/license_status.json`, a zdarzenie
+hosta, jeśli pakiet deklaruje to pole. Pakiet bez deklaracji `hwid` jest
+dopuszczalny. Istniejący status wymaga niezależnej weryfikacji podpisu
+lokalnym fingerprintem. Odczyt zegara i weryfikacja historii anti-rollback
+poprzedzają zapis stanu. Brak plików przy pierwszym uruchomieniu pozwala
+rozpocząć historię. Niedostępny, wadliwy albo nieuwierzytelniony stan powoduje
+odmowę bez zastąpienia poprzednich danych. Migawka licencji (edycja, moduły,
+status trial/maintenance, skrót payloadu) jest zapisywana w
+`var/security/license_status.json`, a zdarzenie
 z weryfikacji trafia jako wpis JSONL do `logs/security_admin.log`, co
 ułatwia audyt działań operatorów OEM.
 
@@ -120,9 +147,9 @@ aktualny status scenariuszy HWID. Procedura operacyjna:
 ## Procedura appeal offline
 
 1. Jeśli rebind nie jest możliwy (np. brak dostępu do OEM), przygotuj pakiet dowodów: log `logs/security_admin.log`, ostatni fingerprint oraz raport CI dryfu.
-2. Przekaż pakiet do zespołu bezpieczeństwa; decyzja o tymczasowym obejściu (np. whitelist komponentów) musi być udokumentowana i wprowadzona jako wpis w `logs/security_admin.log` z polami: `appeal`, ID licencji, przyczyna, akceptujący audytor.
-3. Zarejestruj wyjątek w systemie ticketowym i odnotuj jego identyfikator w logu audytowym (przykład: `{ "event": "appeal", "license_id": "...", "reason": "tpm replacement", "auditor": "...", "ticket": "OEM-1234", "decision": "temporary_allow" }`).
-4. Po wykonaniu rebindu offline zaktualizuj wpis audytowy o numer biletu oraz potwierdzenie, że wyjątek został zamknięty, a następnie dołącz nową migawkę `license_status.json` do tego samego zgłoszenia.
+2. Przekaż pakiet do zespołu bezpieczeństwa. Decyzję w sprawie odwołania udokumentuj w `logs/security_admin.log`, podając zdarzenie `appeal`, ID licencji, przyczynę i akceptującego audytora. Wznowienie chronionego runtime'u wymaga poprawnej weryfikacji licencji i aktywnego `CapabilityGuard`.
+3. Zarejestruj odwołanie w systemie ticketowym i odnotuj identyfikator zgłoszenia w logu audytowym.
+4. Po wykonaniu rebindu offline zaktualizuj wpis audytowy o numer zgłoszenia oraz potwierdzenie zamknięcia odwołania. Dołącz nową migawkę `license_status.json` do tego samego zgłoszenia.
 
 ## Launcher AutoTrader (headless)
 

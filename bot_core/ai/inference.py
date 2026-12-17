@@ -19,10 +19,12 @@ from .data_monitoring import (
     export_drift_alert_report,
 )
 
-from ._license import ensure_ai_signals_enabled
+from ._license import ensure_ai_signals_enabled, resolve_ai_capability_guard
 from .repository import ModelRepository
 
 if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
+
     from .meta import MetaClassifierModel
     from .models import ModelArtifact, ModelScore
     from .validation import CalibrationReport
@@ -123,8 +125,14 @@ class _FeatureDriftMonitor:
 class DecisionModelInference:
     """Wykonuje scoring kandydatów Decision Engine."""
 
-    def __init__(self, repository: ModelRepository) -> None:
-        ensure_ai_signals_enabled("inference modeli AI")
+    def __init__(
+        self,
+        repository: ModelRepository,
+        *,
+        capability_guard: CapabilityGuardInput = ...,
+    ) -> None:
+        self._capability_guard = resolve_ai_capability_guard(capability_guard)
+        ensure_ai_signals_enabled("inference modeli AI", capability_guard=self._capability_guard)
         self._repository = repository
         self._artifact: "ModelArtifact | None" = None
         self._model: Any | None = None
@@ -167,7 +175,7 @@ class DecisionModelInference:
         from .validation import CalibrationReport
 
         self._artifact = self._repository.load_model(artifact)
-        self._model = self._artifact.build_model()
+        self._model = self._artifact.build_model(capability_guard=self._capability_guard)
         metadata = dict(self._artifact.metadata)
         self._target_scale = float(
             getattr(self._artifact, "target_scale", metadata.get("target_scale", 1.0))

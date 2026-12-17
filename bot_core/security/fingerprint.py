@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -416,13 +417,13 @@ def _list_process_names() -> tuple[str, ...]:
             )
         except OSError:
             return ()
-        names: list[str] = []
+        windows_names: list[str] = []
         for line in completed.stdout.splitlines():
             parts = [part.strip('"') for part in line.split(",")]
             if parts and parts[0]:
-                names.append(parts[0])
-        if names:
-            return tuple(dict.fromkeys(names))
+                windows_names.append(parts[0])
+        if windows_names:
+            return tuple(dict.fromkeys(windows_names))
     return ()
 
 
@@ -1011,7 +1012,7 @@ def collect_security_signals(
         elif isinstance(virt_what, str):
             virt_what_entries = (virt_what,)
         else:
-            virt_what_entries = tuple(virt_what)
+            virt_what_entries = tuple(cast(Iterable[str], virt_what))
 
     cpu_signals = _detect_vm_cpu_signals(info, flags)
     mac_signals = _detect_vm_mac_signals(macs)
@@ -1103,21 +1104,24 @@ def _license_secret_path(path: str | os.PathLike[str] | None) -> Path:
 
 def _current_hwid_digest(fingerprint: str) -> str:
     normalized = _normalize_binding_fingerprint(fingerprint)
-    return crypto_current_hwid_digest(normalized)
+    digest: str = crypto_current_hwid_digest(normalized)
+    return digest
 
 
 def _derive_encryption_key(fingerprint: str, salt: bytes) -> bytes:
     normalized = _normalize_binding_fingerprint(fingerprint)
-    return crypto_derive_encryption_key(normalized, salt)
+    key: bytes = crypto_derive_encryption_key(normalized, salt)
+    return key
 
 
 def _encrypt_license_secret(secret: bytes, fingerprint: str) -> Mapping[str, object]:
     normalized = _normalize_binding_fingerprint(fingerprint)
-    return crypto_encrypt_license_secret(
+    document: Mapping[str, object] = crypto_encrypt_license_secret(
         secret,
         normalized,
         file_version=LICENSE_SECRET_FILE_VERSION,
     )
+    return document
 
 
 def _decrypt_license_secret(document: Mapping[str, object]) -> bytes:
@@ -1130,7 +1134,7 @@ def _decrypt_license_secret(document: Mapping[str, object]) -> bytes:
 
     normalized = _normalize_binding_fingerprint(fingerprint)
     try:
-        secret = crypto_decrypt_license_secret(
+        secret: bytes = crypto_decrypt_license_secret(
             document,
             normalized,
             file_version=LICENSE_SECRET_FILE_VERSION,
@@ -1158,27 +1162,28 @@ def _load_secret_from_keyring() -> bytes | None:
         LOGGER.warning("Nie udało się pobrać sekretu licencji z keychaina: %s", exc)
         return None
 
-    if record is None:
-        return None
+    return None if record is None else _decode_keyring_record(record)
 
-    document: Mapping[str, object]
+
+def _decode_keyring_record(record: object) -> bytes:
+    if not isinstance(record, str):
+        raise FingerprintError("Rekord keychaina nie jest tekstem.")
+    secret_b64: object
     try:
-        document = json.loads(record)
+        document: object = json.loads(record)
     except json.JSONDecodeError:
-        try:
-            decoded = base64.b64decode(record.encode("ascii"))
-        except Exception as exc:  # pragma: no cover - odziedziczone formaty
-            raise FingerprintError("Sekret licencji w keychainie ma niepoprawny format.") from exc
-        if len(decoded) < 32:
-            raise FingerprintError("Sekret licencji w keychainie ma niepoprawną długość.")
-        return decoded
-
-    secret_b64 = document.get("secret_b64")
-    if not isinstance(secret_b64, str) or not secret_b64:
-        raise FingerprintError("Rekord keychaina nie zawiera poprawnych danych sekretu.")
+        secret_b64 = record
+    except (ValueError, RecursionError) as exc:
+        raise FingerprintError("Rekord keychaina przekracza limity parsera JSON.") from exc
+    else:
+        if not isinstance(document, dict):
+            raise FingerprintError("Rekord keychaina nie jest obiektem JSON.")
+        secret_b64 = document.get("secret_b64")
+        if not isinstance(secret_b64, str) or not secret_b64:
+            raise FingerprintError("Rekord keychaina nie zawiera poprawnych danych sekretu.")
     try:
-        secret = base64.b64decode(secret_b64.encode("ascii"))
-    except Exception as exc:  # pragma: no cover - dane mogą być uszkodzone
+        secret = base64.b64decode(secret_b64.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as exc:
         raise FingerprintError("Sekret licencji w keychainie jest uszkodzony (base64).") from exc
     if len(secret) < 32:
         raise FingerprintError("Sekret licencji w keychainie ma niepoprawną długość.")
@@ -1311,12 +1316,13 @@ def sign_license_payload(
     secret_bytes = secret if secret is not None else load_license_secret(secret_path)
     key = _derive_license_key(fingerprint, secret_bytes)
     identifier = key_id or "local-hwid"
-    return build_hmac_signature(
+    signature: Mapping[str, str] = build_hmac_signature(
         payload,
         key=key,
         algorithm=LICENSE_SIGNATURE_ALGORITHM,
         key_id=identifier,
     )
+    return signature
 
 
 def verify_license_payload_signature(
@@ -1341,7 +1347,7 @@ def verify_license_payload_signature(
     except FingerprintError:
         return False
     key = _derive_license_key(fingerprint, secret_bytes)
-    expected = build_hmac_signature(
+    expected: Mapping[str, str] = build_hmac_signature(
         payload,
         key=key,
         algorithm=LICENSE_SIGNATURE_ALGORITHM,
@@ -1586,12 +1592,12 @@ def _probe_dongle_identifier(env: Mapping[str, str]) -> Optional[str]:
 def _collect_mac_addresses(env: Mapping[str, str]) -> list[str]:
     override = _sanitize(env.get("OEM_MAC_ADDRESSES"))
     if override:
-        addresses = {
+        override_addresses = {
             candidate.replace(":", "").replace("-", "").lower()
             for candidate in (_sanitize(entry) for entry in override.split(","))
             if candidate
         }
-        return sorted(addresses)
+        return sorted(override_addresses)
 
     addresses: set[str] = set()
     try:

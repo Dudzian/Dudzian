@@ -5,12 +5,12 @@ import enum
 import json
 import time
 from collections.abc import Iterable
-from dataclasses import MISSING as _MISSING, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
 from pathlib import Path
-from types import MethodType, SimpleNamespace
-from typing import Any, Mapping
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
@@ -27,23 +27,15 @@ from bot_core.ai.regime import (
 )
 from bot_core.auto_trader.app import (
     AutoTrader,
+    EmitterLike,
     GuardrailTimelineRecords,
     GuardrailTrigger,
     RiskDecision,
 )
 from bot_core.runtime.journal_analysis import JournalAnalytics
+from bot_core.security.capabilities import build_capabilities_from_payload
+from bot_core.security.guards import CapabilityGuard, LicenseCapabilityError
 from tests.sample_data_loader import load_summary_for_regime
-
-
-_MISSING = object()
-
-
-class _Approval(Enum):
-    APPROVED = "approved"
-    DENIED = "denied"
-
-    def __bool__(self) -> bool:  # pragma: no cover - sugar for readability
-        return self is _Approval.APPROVED
 
 
 class _Emitter:
@@ -51,7 +43,14 @@ class _Emitter:
         self.logs: list[str] = []
         self.events: list[tuple[str, dict[str, Any]]] = []
 
-    def log(self, message: str, *_, **__) -> None:
+    def on(self, event: str, callback: Callable[..., object], *, tag: str | None = None) -> None:
+        # This double records outgoing events only.
+        pass
+
+    def off(self, event: str, *, tag: str | None = None) -> None:
+        pass
+
+    def log(self, message: str, *args: object, **kwargs: object) -> None:
         self.logs.append(message)
 
     def emit(self, event: str, **payload: Any) -> None:
@@ -74,6 +73,62 @@ class _GUI:
 
     def is_demo_mode_active(self) -> bool:
         return self._demo
+
+
+def test_autotrader_regime_presets_use_its_context_license(monkeypatch: pytest.MonkeyPatch) -> None:
+    effective_date = datetime.now(timezone.utc).date()
+    capabilities = build_capabilities_from_payload(
+        {"edition": "standard", "strategies": {"trend_d1": True, "mean_reversion": True}},
+        effective_date=effective_date,
+    )
+    context = SimpleNamespace(
+        capability_guard=CapabilityGuard(capabilities), license_capabilities=capabilities
+    )
+    other_capabilities = build_capabilities_from_payload(
+        {"edition": "pro", "strategies": {"mean_reversion": True}}, effective_date=effective_date
+    )
+    monkeypatch.setattr(
+        "bot_core.security.guards._GLOBAL_GUARD", CapabilityGuard(other_capabilities)
+    )
+    emitter = MagicMock(spec=EmitterLike)
+    trader = AutoTrader(emitter, _GUI(), lambda: "BTCUSDT", bootstrap_context=context)
+    workflow = trader._strategy_regime_workflow
+    assert workflow is not None
+    workflow.register_preset(
+        MarketRegime.TREND,
+        name="trend",
+        entries=[{"engine": "daily_trend_momentum"}],
+        signing_key=b"fixture-preset-key",
+    )
+    workflow.register_preset(
+        MarketRegime.MEAN_REVERSION,
+        name="mean",
+        entries=[{"engine": "mean_reversion"}],
+        signing_key=b"fixture-preset-key",
+    )
+
+    reports = {
+        report.regime: report
+        for report in workflow.inspect_presets(
+            available_data={"ohlcv", "technical_indicators", "spread_history"}
+        )
+    }
+
+    assert reports[MarketRegime.TREND].ready
+    assert not reports[MarketRegime.MEAN_REVERSION].ready
+    assert reports[MarketRegime.MEAN_REVERSION].blocked_reason == "license_blocked"
+
+
+def test_autotrader_refuses_a_context_license_without_its_guard() -> None:
+    capabilities = build_capabilities_from_payload(
+        {"runtime": {"auto_trader": True}}, effective_date=datetime.now(timezone.utc).date()
+    )
+    context = SimpleNamespace(capability_guard=None, license_capabilities=capabilities)
+
+    with pytest.raises(LicenseCapabilityError, match="strażnika"):
+        AutoTrader(
+            MagicMock(spec=EmitterLike), _GUI(), lambda: "BTCUSDT", bootstrap_context=context
+        )
 
 
 class _Provider:
@@ -163,7 +218,9 @@ def test_auto_trader_configure_aliases_updates_candidates() -> None:
     assert "_migration_fallback" in suffixes
 
 
-def test_auto_mode_snapshot_includes_guardrail_trace_and_failover() -> None:
+def test_auto_mode_snapshot_includes_guardrail_trace_and_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     emitter = _Emitter()
     gui = _GUI()
     trader = AutoTrader(emitter, gui, lambda: "BTCUSDT")
@@ -181,7 +238,7 @@ def test_auto_mode_snapshot_includes_guardrail_trace_and_failover() -> None:
         }
     ]
 
-    def _fake_lifecycle(self, **_kwargs: object) -> dict[str, object]:
+    def _fake_lifecycle(**_kwargs: object) -> dict[str, object]:
         return {
             "timestamp": "2024-01-01T00:00:00Z",
             "symbol": "BTCUSDT",
@@ -226,11 +283,9 @@ def test_auto_mode_snapshot_includes_guardrail_trace_and_failover() -> None:
             },
         }
 
-    trader.build_lifecycle_snapshot = MethodType(_fake_lifecycle, trader)
-
-    trader.get_guardrail_event_trace = MethodType(
-        lambda self, decision_id, **_kwargs: guardrail_events,
-        trader,
+    monkeypatch.setattr(trader, "build_lifecycle_snapshot", _fake_lifecycle)
+    monkeypatch.setattr(
+        trader, "get_guardrail_event_trace", lambda decision_id, **kwargs: guardrail_events
     )
 
     class _Journal:
@@ -366,9 +421,6 @@ def test_auto_trader_reallocates_exchange_on_degradation() -> None:
     assert any(
         entry.get("exchange") == "kraken" for entry in exchange_indicators.get("allocations", [])
     )
-
-
-class _RiskServiceStub: ...
 
 
 def test_adjust_strategy_parameters_enters_defensive_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -561,651 +613,7 @@ def _prepare_guardrail_history(monkeypatch: pytest.MonkeyPatch) -> AutoTrader:
     return trader
 
 
-def _build_summary(
-    regime: MarketRegime,
-    *,
-    confidence: float,
-    risk: float,
-    size: int = 3,
-    stability: float | None = None,
-    risk_trend: float | None = None,
-    risk_level: RiskLevel | None = None,
-    risk_volatility: float | None = None,
-    regime_persistence: float | None = None,
-    confidence_path: tuple[float, ...] | None = None,
-    regime_sequence: tuple[MarketRegime, ...] | None = None,
-    confidence_trend: float | None = None,
-    confidence_volatility: float | None = None,
-    regime_streak: int | None = None,
-    transition_rate: float | None = None,
-    instability_score: float | None = None,
-    confidence_decay: float | None = None,
-    drawdown_path: tuple[float, ...] | None = None,
-    volume_trend_path: tuple[float, ...] | None = None,
-    volatility_ratio_path: tuple[float, ...] | None = None,
-    volatility_path: tuple[float, ...] | None = None,
-    avg_drawdown: float | None = None,
-    avg_volume_trend: float | None = None,
-    drawdown_pressure: float | None = None,
-    liquidity_pressure: float | None = None,
-    volatility_ratio: float | None = None,
-    tail_risk_index: float | None = None,
-    shock_frequency: float | None = None,
-    volatility_of_volatility: float | None = None,
-    stress_index: float | None = None,
-    severe_event_rate: float | None = None,
-    cooldown_score: float | None = None,
-    recovery_potential: float | None = None,
-    volatility_trend: float | None = None,
-    drawdown_trend: float | None = None,
-    volume_trend_volatility: float | None = None,
-    stability_projection: float | None = None,
-    degradation_score: float | None = None,
-    skewness_path: tuple[float, ...] | None = None,
-    kurtosis_path: tuple[float, ...] | None = None,
-    volume_imbalance_path: tuple[float, ...] | None = None,
-    skewness_bias: float | None = None,
-    kurtosis_excess: float | None = None,
-    volume_imbalance: float | None = None,
-    distribution_pressure: float | None = None,
-    regime_entropy: float | None = None,
-    resilience_score: float | None = None,
-    stress_balance: float | None = None,
-    liquidity_gap: float | None = None,
-    confidence_resilience: float | None = None,
-    stress_projection: float | None = None,
-    stress_momentum: float | None = None,
-    liquidity_trend: float | None = None,
-    confidence_fragility: float | None = None,
-) -> RegimeSummary:
-    if size < 1:
-        size = 1
-    resolved_risk_trend = 0.0 if risk_trend is None else risk_trend
-    resolved_stability = 1.0 if stability is None else stability
-    risk_values: list[float]
-    if size >= 2 and risk_trend is not None:
-        start_risk = max(0.0, min(1.0, risk - resolved_risk_trend))
-        end_risk = max(0.0, min(1.0, risk))
-        step = (end_risk - start_risk) / (size - 1) if size > 1 else 0.0
-        risk_values = [start_risk + step * idx for idx in range(size)]
-    else:
-        risk_values = [risk for _ in range(size)]
-
-    if confidence_path is not None and len(confidence_path) == size:
-        confidences = list(confidence_path)
-    else:
-        confidences = [confidence for _ in range(size)]
-
-    if regime_sequence is not None and len(regime_sequence) == size:
-        regimes = list(regime_sequence)
-    else:
-        regimes = [regime for _ in range(size)]
-
-    counts: dict[MarketRegime, float] = {}
-    for entry in regimes:
-        counts[entry] = counts.get(entry, 0.0) + 1.0
-    distribution = np.asarray(list(counts.values()), dtype=float)
-    if distribution.size:
-        probabilities = distribution / distribution.sum()
-        default_regime_entropy = float(
-            np.clip(
-                -np.nansum(probabilities * np.log(probabilities + 1e-12))
-                / (np.log(len(MarketRegime)) or 1.0),
-                0.0,
-                1.0,
-            )
-        )
-    else:
-        default_regime_entropy = 0.0
-
-    drawdowns = (
-        list(drawdown_path)
-        if drawdown_path is not None and len(drawdown_path) == size
-        else [0.12 for _ in range(size)]
-    )
-    volume_trends = (
-        list(volume_trend_path)
-        if volume_trend_path is not None and len(volume_trend_path) == size
-        else [0.02 for _ in range(size)]
-    )
-    volatility_ratios = (
-        list(volatility_ratio_path)
-        if volatility_ratio_path is not None and len(volatility_ratio_path) == size
-        else [1.1 for _ in range(size)]
-    )
-
-    volatilities = (
-        list(volatility_path)
-        if volatility_path is not None and len(volatility_path) == size
-        else [0.02 for _ in range(size)]
-    )
-
-    skew_values = (
-        list(skewness_path)
-        if skewness_path is not None and len(skewness_path) == size
-        else [0.0 for _ in range(size)]
-    )
-    kurtosis_values = (
-        list(kurtosis_path)
-        if kurtosis_path is not None and len(kurtosis_path) == size
-        else [0.0 for _ in range(size)]
-    )
-    volume_imbalance_values = (
-        list(volume_imbalance_path)
-        if volume_imbalance_path is not None and len(volume_imbalance_path) == size
-        else [0.0 for _ in range(size)]
-    )
-
-    snapshots = tuple(
-        RegimeSnapshot(
-            regime=regimes[idx],
-            confidence=confidences[idx],
-            risk_score=risk_values[idx],
-            drawdown=drawdowns[idx],
-            volatility=volatilities[idx],
-            volume_trend=volume_trends[idx],
-            volatility_ratio=volatility_ratios[idx],
-            return_skew=skew_values[idx],
-            return_kurtosis=kurtosis_values[idx],
-            volume_imbalance=volume_imbalance_values[idx],
-        )
-        for idx in range(size)
-    )
-    resolved_level = risk_level
-    if resolved_level is None:
-        if risk >= 0.85 or resolved_risk_trend >= 0.25:
-            resolved_level = RiskLevel.CRITICAL
-        elif risk >= 0.65 or (resolved_risk_trend >= 0.1 and resolved_stability < 0.7):
-            resolved_level = RiskLevel.ELEVATED
-        elif (
-            risk <= 0.25
-            and resolved_risk_trend <= 0.0
-            and resolved_stability >= 0.55
-            and confidence >= 0.5
-        ):
-            resolved_level = RiskLevel.CALM
-        elif risk <= 0.45 and resolved_risk_trend <= 0.05:
-            resolved_level = RiskLevel.BALANCED
-        else:
-            resolved_level = RiskLevel.WATCH
-    resolved_volatility = risk_volatility
-    if resolved_volatility is None:
-        if len(snapshots) <= 1:
-            resolved_volatility = 0.0
-        else:
-            values = [snap.risk_score for snap in snapshots]
-            mean = sum(values) / len(values)
-            resolved_volatility = (
-                sum((value - mean) ** 2 for value in values) / len(values)
-            ) ** 0.5
-    resolved_persistence = regime_persistence
-    if resolved_persistence is None:
-        if len(snapshots) <= 1:
-            resolved_persistence = 1.0
-        else:
-            changes = sum(
-                1
-                for idx in range(1, len(snapshots))
-                if snapshots[idx].regime != snapshots[idx - 1].regime
-            )
-            resolved_persistence = 1.0 - (changes / (len(snapshots) - 1))
-    resolved_conf_trend = confidence_trend
-    if resolved_conf_trend is None:
-        if len(snapshots) >= 2:
-            resolved_conf_trend = snapshots[-1].confidence - snapshots[0].confidence
-        else:
-            resolved_conf_trend = 0.0
-    resolved_conf_vol = confidence_volatility
-    if resolved_conf_vol is None:
-        if len(snapshots) <= 1:
-            resolved_conf_vol = 0.0
-        else:
-            values = [snap.confidence for snap in snapshots]
-            mean = sum(values) / len(values)
-            resolved_conf_vol = (sum((value - mean) ** 2 for value in values) / len(values)) ** 0.5
-    resolved_streak = regime_streak
-    if resolved_streak is None:
-        resolved_streak = 0
-        latest = snapshots[-1].regime
-        for snap in reversed(snapshots):
-            if snap.regime is latest:
-                resolved_streak += 1
-            else:
-                break
-    resolved_conf_trend = float(resolved_conf_trend)
-    resolved_conf_vol = float(resolved_conf_vol)
-    resolved_streak = int(resolved_streak)
-    resolved_transition_rate = (
-        float(transition_rate)
-        if transition_rate is not None
-        else float(max(0.0, 1.0 - resolved_persistence))
-    )
-    resolved_conf_decay = (
-        float(confidence_decay)
-        if confidence_decay is not None
-        else float(max(0.0, -resolved_conf_trend))
-    )
-    resolved_risk_volatility = resolved_volatility if resolved_volatility is not None else 0.0
-    risk_vol_norm = min(resolved_risk_volatility / 0.3, 1.0)
-    conf_vol_norm = min(resolved_conf_vol / 0.2, 1.0)
-    if instability_score is None:
-        resolved_instability = min(
-            1.0,
-            0.4 * risk_vol_norm
-            + 0.3 * resolved_transition_rate
-            + 0.2 * conf_vol_norm
-            + 0.1 * min(resolved_conf_decay, 1.0),
-        )
-    else:
-        resolved_instability = float(instability_score)
-    resolved_avg_drawdown = (
-        float(avg_drawdown) if avg_drawdown is not None else float(sum(drawdowns) / len(drawdowns))
-    )
-    resolved_avg_volume_trend = (
-        float(avg_volume_trend)
-        if avg_volume_trend is not None
-        else float(sum(volume_trends) / len(volume_trends))
-    )
-    volume_trend_component = min(max(0.0, -resolved_avg_volume_trend) / 0.35, 1.0)
-    resolved_volatility_ratio = (
-        float(volatility_ratio)
-        if volatility_ratio is not None
-        else float(sum(volatility_ratios) / len(volatility_ratios))
-    )
-    resolved_drawdown_pressure = (
-        float(drawdown_pressure)
-        if drawdown_pressure is not None
-        else min(1.0, resolved_avg_drawdown / 0.25)
-    )
-    resolved_liquidity_pressure = (
-        float(liquidity_pressure)
-        if liquidity_pressure is not None
-        else min(
-            1.0,
-            max(0.0, -resolved_avg_volume_trend) / 0.4
-            + max(0.0, resolved_volatility_ratio - 1.0) * 0.35
-            + max(0.0, resolved_instability - 0.4) * 0.2,
-        )
-    )
-    resolved_tail_risk_index = (
-        float(tail_risk_index)
-        if tail_risk_index is not None
-        else min(
-            1.0,
-            sum(
-                1
-                for snap in snapshots
-                if snap.drawdown >= 0.22 or snap.volatility >= 0.035 or snap.volatility_ratio >= 1.4
-            )
-            / max(len(snapshots), 1),
-        )
-    )
-    resolved_shock_frequency = (
-        float(shock_frequency)
-        if shock_frequency is not None
-        else (
-            0.0
-            if len(snapshots) <= 1
-            else min(
-                1.0,
-                (
-                    sum(
-                        1
-                        for idx in range(1, len(snapshots))
-                        if abs(snapshots[idx].risk_score - snapshots[idx - 1].risk_score) >= 0.12
-                    )
-                    + sum(
-                        1
-                        for idx in range(1, len(snapshots))
-                        if snapshots[idx].regime is not snapshots[idx - 1].regime
-                    )
-                )
-                / (len(snapshots) - 1),
-            )
-        )
-    )
-    resolved_vol_of_vol = (
-        float(volatility_of_volatility)
-        if volatility_of_volatility is not None
-        else (float(np.std(volatilities, dtype=float)) if len(volatilities) >= 2 else 0.0)
-    )
-    resolved_stress_index = (
-        float(stress_index)
-        if stress_index is not None
-        else min(
-            1.0,
-            0.45 * resolved_tail_risk_index
-            + 0.3 * resolved_shock_frequency
-            + 0.25
-            * max(min(resolved_risk_volatility / 0.3, 1.0), min(resolved_vol_of_vol / 0.025, 1.0)),
-        )
-    )
-    if severe_event_rate is not None:
-        resolved_severe_event_rate = float(severe_event_rate)
-    else:
-        severe_events = sum(
-            1
-            for snap in snapshots
-            if (
-                snap.risk_score >= 0.75
-                or snap.drawdown >= 0.22
-                or snap.volatility >= 0.035
-                or snap.volatility_ratio >= 1.45
-            )
-        )
-        resolved_severe_event_rate = float(min(1.0, severe_events / max(len(snapshots), 1)))
-    if recovery_potential is not None:
-        resolved_recovery_potential = float(recovery_potential)
-    else:
-        resolved_recovery_potential = float(
-            min(
-                1.0,
-                0.45 * max(0.0, -resolved_risk_trend)
-                + 0.25 * max(0.0, confidence - 0.5)
-                + 0.2 * max(0.0, resolved_persistence - 0.55)
-                + 0.15 * max(0.0, 0.4 - resolved_risk_volatility)
-                + 0.15 * max(0.0, 0.35 - resolved_drawdown_pressure)
-                + 0.15 * max(0.0, 0.35 - resolved_liquidity_pressure),
-            )
-        )
-    if cooldown_score is not None:
-        resolved_cooldown_score = float(cooldown_score)
-    else:
-        resolved_cooldown_score = float(
-            min(
-                1.0,
-                0.4 * resolved_severe_event_rate
-                + 0.25 * resolved_stress_index
-                + 0.2 * max(0.0, resolved_instability - 0.5)
-                + 0.15 * max(0.0, resolved_conf_decay)
-                + 0.15 * max(0.0, resolved_drawdown_pressure - 0.5)
-                + 0.15 * max(0.0, resolved_liquidity_pressure - 0.5),
-            )
-        )
-    if volatility_trend is not None:
-        resolved_volatility_trend = float(volatility_trend)
-    else:
-        resolved_volatility_trend = (
-            float(np.clip(volatilities[-1] - volatilities[0], -0.05, 0.05))
-            if len(volatilities) >= 2
-            else 0.0
-        )
-    if drawdown_trend is not None:
-        resolved_drawdown_trend = float(drawdown_trend)
-    else:
-        resolved_drawdown_trend = (
-            float(np.clip(drawdowns[-1] - drawdowns[0], -0.4, 0.4)) if len(drawdowns) >= 2 else 0.0
-        )
-    if volume_trend_volatility is not None:
-        resolved_volume_trend_volatility = float(volume_trend_volatility)
-    else:
-        resolved_volume_trend_volatility = (
-            float(np.std(volume_trends, dtype=float)) if len(volume_trends) >= 2 else 0.0
-        )
-    vol_trend_intensity = min(1.0, max(0.0, resolved_volatility_trend) / 0.03)
-    drawdown_trend_intensity = min(1.0, max(0.0, resolved_drawdown_trend) / 0.18)
-    volume_trend_vol_norm = min(1.0, resolved_volume_trend_volatility / 0.25)
-    if degradation_score is not None:
-        resolved_degradation_score = float(degradation_score)
-    else:
-        resolved_degradation_score = float(
-            min(
-                1.0,
-                0.35 * vol_trend_intensity
-                + 0.35 * drawdown_trend_intensity
-                + 0.2 * volume_trend_vol_norm
-                + 0.1 * max(0.0, resolved_instability - 0.45)
-                + 0.1 * max(0.0, resolved_tail_risk_index - 0.4)
-                + 0.1 * max(0.0, resolved_stress_index - 0.45),
-            )
-        )
-    if skewness_bias is not None:
-        resolved_skewness_bias = float(skewness_bias)
-    else:
-        resolved_skewness_bias = float(np.mean(skew_values)) if skew_values else 0.0
-    if kurtosis_excess is not None:
-        resolved_kurtosis_excess = float(kurtosis_excess)
-    else:
-        resolved_kurtosis_excess = float(np.mean(kurtosis_values)) if kurtosis_values else 0.0
-    if volume_imbalance is not None:
-        resolved_volume_imbalance = float(volume_imbalance)
-    else:
-        resolved_volume_imbalance = (
-            float(np.mean(volume_imbalance_values)) if volume_imbalance_values else 0.0
-        )
-    if distribution_pressure is not None:
-        resolved_distribution_pressure = float(distribution_pressure)
-    else:
-        resolved_distribution_pressure = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.3 * min(abs(resolved_skewness_bias) / 1.5, 1.0)
-                    + 0.3 * min(max(0.0, resolved_kurtosis_excess) / 3.0, 1.0)
-                    + 0.2 * min(abs(resolved_volume_imbalance) / 0.6, 1.0)
-                    + 0.1 * max(0.0, resolved_instability - 0.45),
-                ),
-            )
-        )
-    if stability_projection is not None:
-        resolved_stability_projection = float(stability_projection)
-    else:
-        resolved_stability_projection = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.45 * resolved_persistence
-                    + 0.25 * max(0.0, 1.0 - resolved_transition_rate)
-                    + 0.2 * max(0.0, 1.0 - risk_vol_norm)
-                    + 0.15 * resolved_recovery_potential
-                    - 0.25 * vol_trend_intensity
-                    - 0.2 * drawdown_trend_intensity
-                    - 0.15 * volume_trend_vol_norm,
-                ),
-            )
-        )
-    if regime_entropy is not None:
-        resolved_regime_entropy = float(regime_entropy)
-    else:
-        resolved_regime_entropy = default_regime_entropy
-    if stress_balance is not None:
-        resolved_stress_balance = float(stress_balance)
-    else:
-        resolved_stress_balance = float(
-            np.clip(
-                0.5 + 0.5 * (resolved_recovery_potential - resolved_stress_index),
-                0.0,
-                1.0,
-            )
-        )
-    if resilience_score is not None:
-        resolved_resilience_score = float(resilience_score)
-    else:
-        resolved_resilience_score = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.3 * resolved_recovery_potential
-                    + 0.25 * resolved_stability_projection
-                    + 0.2 * max(0.0, 1.0 - resolved_drawdown_pressure)
-                    + 0.12 * max(0.0, 1.0 - resolved_liquidity_pressure)
-                    + 0.08
-                    * max(
-                        0.0,
-                        1.0
-                        - min(
-                            1.0,
-                            max(0.0, -resolved_avg_volume_trend) / 0.35,
-                        ),
-                    )
-                    + 0.05 * max(0.0, 1.0 - resolved_conf_decay)
-                    + 0.05 * max(0.0, 1.0 - resolved_distribution_pressure),
-                ),
-            )
-        )
-    if liquidity_gap is not None:
-        resolved_liquidity_gap = float(liquidity_gap)
-    else:
-        resolved_liquidity_gap = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.45 * resolved_liquidity_pressure
-                    + 0.25 * min(max(0.0, -resolved_avg_volume_trend) / 0.35, 1.0)
-                    + 0.2 * min(abs(resolved_volume_imbalance) / 0.6, 1.0)
-                    + 0.1 * max(0.0, resolved_instability - 0.45)
-                    + 0.1 * max(0.0, resolved_volatility_ratio - 1.0)
-                    - 0.2 * resolved_recovery_potential,
-                ),
-            )
-        )
-    if confidence_resilience is not None:
-        resolved_confidence_resilience = float(confidence_resilience)
-    else:
-        resolved_confidence_resilience = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.35 * confidence
-                    + 0.2 * max(0.0, 1.0 - resolved_conf_decay)
-                    + 0.15 * max(0.0, 1.0 - conf_vol_norm)
-                    + 0.15 * max(0.0, resolved_conf_trend + 0.15)
-                    + 0.15 * resolved_resilience_score
-                    - 0.1 * resolved_distribution_pressure
-                    - 0.1 * resolved_liquidity_gap,
-                ),
-            )
-        )
-    if stress_projection is not None:
-        resolved_stress_projection = float(stress_projection)
-    else:
-        resolved_stress_projection = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.35 * resolved_stress_index
-                    + 0.25 * resolved_degradation_score
-                    + 0.15 * resolved_tail_risk_index
-                    + 0.1 * resolved_shock_frequency
-                    + 0.1 * resolved_distribution_pressure
-                    + 0.1 * resolved_liquidity_gap
-                    - 0.2 * resolved_recovery_potential
-                    - 0.1 * resolved_resilience_score,
-                ),
-            )
-        )
-    if stress_momentum is not None:
-        resolved_stress_momentum = float(stress_momentum)
-    else:
-        resolved_stress_momentum = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.4 * resolved_stress_index
-                    + 0.3 * resolved_stress_projection
-                    + 0.2 * resolved_tail_risk_index
-                    + 0.15 * resolved_shock_frequency
-                    + 0.1 * max(0.0, resolved_risk_trend)
-                    - 0.2 * resolved_recovery_potential,
-                ),
-            )
-        )
-    if liquidity_trend is not None:
-        resolved_liquidity_trend = float(liquidity_trend)
-    else:
-        resolved_liquidity_trend = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.5 * resolved_liquidity_pressure
-                    + 0.3 * resolved_liquidity_gap
-                    + 0.2 * volume_trend_component
-                    + 0.1 * max(0.0, volume_trend_vol_norm - 0.4)
-                    - 0.2 * resolved_recovery_potential,
-                ),
-            )
-        )
-    if confidence_fragility is not None:
-        resolved_confidence_fragility = float(confidence_fragility)
-    else:
-        resolved_confidence_fragility = float(
-            min(
-                1.0,
-                max(
-                    0.0,
-                    0.35 * conf_vol_norm
-                    + 0.3 * resolved_conf_decay
-                    + 0.2 * max(0.0, -resolved_conf_trend)
-                    + 0.1 * resolved_regime_entropy
-                    + 0.1 * resolved_distribution_pressure,
-                ),
-            )
-        )
-    return RegimeSummary(
-        regime=regime,
-        confidence=confidence,
-        risk_score=risk,
-        stability=resolved_stability,
-        risk_trend=resolved_risk_trend,
-        risk_level=resolved_level,
-        risk_volatility=resolved_volatility,
-        regime_persistence=resolved_persistence,
-        transition_rate=resolved_transition_rate,
-        confidence_trend=resolved_conf_trend,
-        confidence_volatility=resolved_conf_vol,
-        regime_streak=resolved_streak,
-        instability_score=resolved_instability,
-        confidence_decay=resolved_conf_decay,
-        avg_drawdown=resolved_avg_drawdown,
-        avg_volume_trend=resolved_avg_volume_trend,
-        drawdown_pressure=resolved_drawdown_pressure,
-        liquidity_pressure=resolved_liquidity_pressure,
-        volatility_ratio=resolved_volatility_ratio,
-        regime_entropy=resolved_regime_entropy,
-        tail_risk_index=resolved_tail_risk_index,
-        shock_frequency=resolved_shock_frequency,
-        volatility_of_volatility=resolved_vol_of_vol,
-        stress_index=resolved_stress_index,
-        severe_event_rate=resolved_severe_event_rate,
-        cooldown_score=resolved_cooldown_score,
-        recovery_potential=resolved_recovery_potential,
-        resilience_score=resolved_resilience_score,
-        stress_balance=resolved_stress_balance,
-        liquidity_gap=resolved_liquidity_gap,
-        confidence_resilience=resolved_confidence_resilience,
-        stress_projection=resolved_stress_projection,
-        stress_momentum=resolved_stress_momentum,
-        liquidity_trend=resolved_liquidity_trend,
-        confidence_fragility=resolved_confidence_fragility,
-        volatility_trend=resolved_volatility_trend,
-        drawdown_trend=resolved_drawdown_trend,
-        volume_trend_volatility=resolved_volume_trend_volatility,
-        stability_projection=resolved_stability_projection,
-        degradation_score=resolved_degradation_score,
-        skewness_bias=resolved_skewness_bias,
-        kurtosis_excess=resolved_kurtosis_excess,
-        volume_imbalance=resolved_volume_imbalance,
-        distribution_pressure=resolved_distribution_pressure,
-        history=snapshots,
-    )
-
-
 class _RiskServiceStub:
-    def __init__(self, approval: bool) -> None:
-        self._approval = approval
-        self.calls: list[RiskDecision] = []
-
-    def __call__(self, decision: RiskDecision) -> bool:
-        return self.evaluate_decision(decision)
-
     def __init__(self, approval: Any) -> None:
         self._approval = approval
         self.calls: list[RiskDecision] = []
@@ -1226,22 +634,12 @@ class _RiskServiceResponseStub:
         self._response = response
         self.calls: list[RiskDecision] = []
 
-    def evaluate_decision(self, decision: RiskDecision) -> Any:
-        self.calls.append(decision)
-        result = self._response
-        if callable(result):
-            result = result()
-        return result
-
     def _resolve(self) -> Any:
         return self._response() if callable(self._response) else self._response
 
     def evaluate_decision(self, decision: RiskDecision) -> Any:
         self.calls.append(decision)
         return self._resolve()
-
-    def __call__(self, decision: RiskDecision) -> Any:  # pragma: no cover - compatibility shim
-        return self.evaluate_decision(decision)
 
     def __call__(self, decision: RiskDecision) -> Any:  # pragma: no cover - compatibility shim
         return self.evaluate_decision(decision)
@@ -1255,12 +653,6 @@ class _ExecutionServiceStub:
     def execute_decision(self, decision: RiskDecision) -> None:
         self.calls.append(decision)
         self.methods.append("execute_decision")
-
-    def execute(self, decision: RiskDecision) -> None:
-        self.calls.append(decision)
-        self.methods.append("execute")
-        self.methods.append("execute_decision")
-        self.calls.append(decision)
 
     def execute(self, decision: RiskDecision) -> None:
         self.methods.append("execute")
@@ -1279,7 +671,8 @@ class _ExecutionServiceExecuteOnly:
         self.calls.append(decision)
 
 
-_MISSING = object()
+class _SummaryDefault(enum.Enum):
+    MISSING = enum.auto()
 
 
 class _Approval(enum.Enum):
@@ -1310,7 +703,7 @@ def _build_summary(
 
 def test_map_regime_to_signal_respects_config(monkeypatch: pytest.MonkeyPatch) -> None:
     config_loader.reset_threshold_cache()
-    baseline = copy.deepcopy(config_loader.load_risk_thresholds())
+    baseline: dict[str, Any] = copy.deepcopy(config_loader.load_risk_thresholds())
     baseline["auto_trader"]["map_regime_to_signal"]["assessment_confidence"] = 0.9
 
     def _patched_loader(*_: object, **__: object) -> dict[str, object]:
@@ -1953,13 +1346,13 @@ class AutoTradeResult:
     def run_followup(
         self,
         *,
-        summary: RegimeSummary | None = _MISSING,
+        summary: RegimeSummary | None | _SummaryDefault = _SummaryDefault.MISSING,
         market_data: pd.DataFrame | None = None,
         assessments: Iterable[_DummyAssessment] | None = None,
     ) -> RiskDecision:
         if assessments is not None:
             self.queue_assessments(*tuple(assessments))
-        if summary is not _MISSING:
+        if not isinstance(summary, _SummaryDefault):
             self.update_summary(summary)
         if market_data is not None:
             self.provider.df = market_data
@@ -3660,7 +3053,7 @@ def test_auto_trader_risk_history_emits_events(monkeypatch: pytest.MonkeyPatch) 
         details={"origin": "listener-test"},
     )
 
-    payloads: list[dict[str, Any]] = []
+    payloads: list[Mapping[str, Any]] = []
     trader.add_risk_evaluation_listener(payloads.append)
 
     with pytest.raises(TypeError):
@@ -3785,7 +3178,7 @@ def test_auto_trader_load_risk_evaluations_notifies_listeners(
         market_data_provider=_Provider(_build_market_data()),
     )
 
-    default_notifications: list[dict[str, Any]] = []
+    default_notifications: list[Mapping[str, Any]] = []
     loader.add_risk_evaluation_listener(default_notifications.append)
 
     loader.load_risk_evaluations(payload)
@@ -3808,7 +3201,7 @@ def test_auto_trader_load_risk_evaluations_notifies_listeners(
         market_data_provider=_Provider(_build_market_data()),
     )
 
-    notified: list[dict[str, Any]] = []
+    notified: list[Mapping[str, Any]] = []
     notifying_loader.add_risk_evaluation_listener(notified.append)
 
     notifying_loader.load_risk_evaluations(payload, notify_listeners=True)
@@ -3995,7 +3388,7 @@ def test_auto_trader_loads_and_imports_risk_evaluations(tmp_path: Path) -> None:
     restored_all = trader.get_risk_evaluations()
     assert [entry["decision"]["state"] for entry in restored_all] == ["active", "blocked"]
 
-    partial_payload = copy.deepcopy(export)
+    partial_payload = copy.deepcopy(dict(export))
     partial_entry = copy.deepcopy(partial_payload["entries"][0])
     partial_entry["timestamp"] = (
         pd.Timestamp(partial_entry["timestamp"]) + pd.Timedelta(seconds=90)

@@ -7,10 +7,12 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from typing import Callable, Tuple, cast
+from typing import TYPE_CHECKING, Callable, Tuple, cast
 
 from bot_core.observability.metrics import MetricsRegistry, get_global_metrics_registry
-from bot_core.security.guards import get_capability_guard
+
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,7 +82,8 @@ class MetricsHTTPServer(ThreadingMixIn, HTTPServer):
         return self._path_matcher(path)
 
     def render_metrics(self) -> bytes:
-        return self._registry.render_prometheus().encode("utf-8")
+        rendered: str = self._registry.render_prometheus()
+        return rendered.encode("utf-8")
 
 
 def _build_path_matcher(metrics_path: str) -> Callable[[str], bool]:
@@ -94,25 +97,24 @@ def _build_path_matcher(metrics_path: str) -> Callable[[str], bool]:
     return matcher
 
 
-def _require_observability_module(message: str) -> None:
-    guard = get_capability_guard()
-    if guard is None:
-        return
-    guard.require_module("observability_ui", message=message)
-
-
 def start_http_server(
     port: int,
     host: str = "127.0.0.1",
     *,
     registry: MetricsRegistry | None = None,
     metrics_path: str = _DEFAULT_METRICS_PATH,
+    capability_guard: CapabilityGuardInput = ...,
 ) -> Tuple[MetricsHTTPServer, threading.Thread]:
     """Uruchamia serwer metryk w tle i zwraca parę (server, thread)."""
 
-    _require_observability_module(
-        "Moduł Observability UI jest wymagany do uruchomienia serwera metryk.",
-    )
+    from bot_core.security.guards import resolve_capability_guard
+
+    guard = resolve_capability_guard(capability_guard)
+    if guard is not None:
+        guard.require_module(
+            "observability_ui",
+            message="Moduł Observability UI jest wymagany do uruchomienia serwera metryk.",
+        )
 
     server = MetricsHTTPServer((host, port), registry=registry, metrics_path=metrics_path)
     thread = threading.Thread(target=server.serve_forever, name="metrics-http-server", daemon=True)

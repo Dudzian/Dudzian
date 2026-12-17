@@ -2,17 +2,24 @@ from __future__ import annotations
 
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
+from threading import Event, current_thread
+from types import TracebackType
+from typing import IO, Mapping
 
 import pytest
 from nacl.signing import SigningKey
 
+from bot_core.security import license_service as license_service_module
 from bot_core.security.clock import ClockService
 from bot_core.security.fingerprint import sign_license_payload
 from bot_core.security.license_service import (
+    LicenseBundleError,
     LicenseRollbackDetectedError,
     LicenseService,
+    LicenseSnapshot,
     LicenseStateTamperedError,
 )
 
@@ -148,6 +155,195 @@ def test_tampering_with_status_file_is_detected(
         service.load_from_file(bundle_path)
 
 
+@pytest.mark.parametrize("content", [b"{", b"[]", b"null", b"\xff"])
+def test_rollback_status_loader_refuses_malformed_existing_document(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str], content: bytes
+) -> None:
+    service, status_path, _, _, _ = license_service
+    status_path.write_bytes(content)
+
+    with pytest.raises(LicenseStateTamperedError):
+        service._load_status_document()
+
+    assert status_path.read_bytes() == content
+
+
+def test_rollback_status_loader_refuses_read_error(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, status_path, _, _, _ = license_service
+    status_path.write_text("{}", encoding="utf-8")
+    original_read = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs) -> str:
+        if path == status_path:
+            raise PermissionError("fixture read failure")
+        return original_read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_text)
+        with pytest.raises(LicenseStateTamperedError):
+            service._load_status_document()
+
+    assert status_path.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("effective_date", "invalid-date"),
+        ("payload_sha256", "invalid-digest"),
+        ("issued_at", "invalid-date"),
+        ("sequence", "invalid-sequence"),
+    ],
+)
+def test_rollback_status_parser_rejects_invalid_monotonic_data(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str], key: str, value: str
+) -> None:
+    service, _, _, _, _ = license_service
+    payload = {"effective_date": "2025-07-02", "payload_sha256": "ab" * 32, key: value}
+
+    with pytest.raises(LicenseStateTamperedError):
+        service._parse_monotonic_payload(payload)
+
+
+@pytest.mark.parametrize("content", [b"{", b"{}", b'{"last_seen_date":"invalid-date"}'])
+def test_license_clock_refuses_invalid_existing_state(tmp_path: Path, content: bytes) -> None:
+    state_path = tmp_path / "clock.json"
+    state_path.write_bytes(content)
+    clock = ClockService(state_path=state_path, today_provider=lambda: date(2025, 7, 2))
+
+    with pytest.raises(RuntimeError, match="stanu zegara licencji"):
+        clock.effective_today()
+
+    assert state_path.read_bytes() == content
+
+
+def test_signed_invalid_active_trial_preserves_license_state(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str], tmp_path: Path
+) -> None:
+    service, status_path, signing_key, _, _ = license_service
+    bundle_path = tmp_path / "license.lic"
+    payload = _sample_payload(sequence=5, issued_at="2025-07-01")
+    _write_license_bundle(bundle_path, payload, signing_key)
+    service.load_from_file(bundle_path)
+    paths = (status_path, tmp_path / "clock.json", tmp_path / "audit.log")
+    original_data = [path.read_bytes() for path in paths]
+
+    payload["trial"] = {"enabled": True, "expires_at": "invalid-date"}
+    _write_license_bundle(bundle_path, payload, signing_key)
+
+    with pytest.raises(LicenseBundleError, match="trial.expires_at"):
+        service.load_from_file(bundle_path)
+
+    assert [path.read_bytes() for path in paths] == original_data
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("status.json", b"{}"),
+        ("status.json", b'{"monotonic":{}}'),
+        ("clock.json", b'{"last_seen_date":"invalid-date"}'),
+    ],
+)
+def test_invalid_persisted_history_refused_without_replacing_license_state(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str],
+    tmp_path: Path,
+    name: str,
+    content: bytes,
+) -> None:
+    service, status_path, signing_key, _, _ = license_service
+    bundle_path = tmp_path / "license.lic"
+    payload = _sample_payload(sequence=5, issued_at="2025-07-01")
+    _write_license_bundle(bundle_path, payload, signing_key)
+    service.load_from_file(bundle_path)
+    (tmp_path / name).write_bytes(content)
+    paths = (status_path, tmp_path / "clock.json", tmp_path / "audit.log")
+    original_data = [path.read_bytes() for path in paths]
+
+    with pytest.raises(LicenseStateTamperedError):
+        service.load_from_file(bundle_path)
+
+    assert [path.read_bytes() for path in paths] == original_data
+
+
+def test_concurrent_load_verifies_against_latest_committed_status(
+    license_service: tuple[LicenseService, Path, SigningKey, Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, status_path, signing_key, binding_secret, hwid = license_service
+    initial = tmp_path / "initial.lic"
+    newer = tmp_path / "newer.lic"
+    preceding = tmp_path / "preceding.lic"
+    _write_license_bundle(initial, _sample_payload(5, "2025-05-01"), signing_key)
+    _write_license_bundle(newer, _sample_payload(7, "2025-07-01"), signing_key)
+    _write_license_bundle(preceding, _sample_payload(6, "2025-06-01"), signing_key)
+    service.load_from_file(initial)
+
+    concurrent_service = LicenseService(
+        verify_key_hex=signing_key.verify_key.encode().hex(),
+        state_path=tmp_path / "clock.json",
+        status_path=status_path,
+        audit_log_path=tmp_path / "audit.log",
+        today_provider=lambda: date(2025, 7, 2),
+        hwid_provider=StaticHwIdProvider(hwid),
+        binding_secret_path=binding_secret,
+    )
+    before_commit = Event()
+    waiting_to_verify = Event()
+    allow_commit = Event()
+    real_lock = license_service_module._LICENSE_STATE_LOCK
+    original_write = service._write_status_snapshot
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if current_thread().name.startswith("verify-preceding"):
+                waiting_to_verify.set()
+            real_lock.acquire()
+
+        def __exit__(self, *exc_info: object) -> None:
+            real_lock.release()
+
+    def write_status(
+        snapshot: LicenseSnapshot,
+        *,
+        status_path: Path,
+        history: Mapping[str, license_service_module._HistoryBounds],
+        local_projection: Mapping[str, object] | None,
+    ) -> None:
+        before_commit.set()
+        assert allow_commit.wait(5)
+        original_write(
+            snapshot, status_path=status_path, history=history, local_projection=local_projection
+        )
+
+    monkeypatch.setattr(license_service_module, "_LICENSE_STATE_LOCK", ObservedLock())
+    monkeypatch.setattr(service, "_write_status_snapshot", write_status)
+
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="commit-newer") as publisher,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="verify-preceding") as verifier,
+    ):
+        accepted = publisher.submit(service.load_from_file, newer)
+        try:
+            assert before_commit.wait(5)
+            refused = verifier.submit(concurrent_service.load_from_file, preceding)
+            assert waiting_to_verify.wait(5)
+        finally:
+            allow_commit.set()
+
+        snapshot = accepted.result(timeout=5)
+        with pytest.raises(LicenseRollbackDetectedError):
+            refused.result(timeout=5)
+
+    document = json.loads(status_path.read_text(encoding="utf-8"))
+    assert document["monotonic"]["sequence"] == 7
+    assert document["monotonic"]["payload_sha256"] == snapshot.payload_sha256
+
+
 def test_status_file_write_is_atomic(
     license_service: tuple[LicenseService, Path, SigningKey, Path, str],
     tmp_path: Path,
@@ -204,7 +400,11 @@ def test_previous_status_digest_is_case_insensitive(
 
     status_document = json.loads(status_path.read_text(encoding="utf-8"))
     status_document["payload_sha256"] = status_document["payload_sha256"].upper()
+    status_document.pop("history")
+    status_document.pop("history_version")
+    status_document.pop("history_layout")
     monotonic = status_document["monotonic"]
+    monotonic.pop("hwid", None)
     monotonic["payload_sha256"] = monotonic["payload_sha256"].upper()
     status_document["signature"] = dict(
         sign_license_payload(
@@ -251,15 +451,20 @@ def test_status_file_partial_write_failure_is_rolled_back(
     original_open = Path.open
 
     class FailingWriter:
-        def __init__(self, handle: object) -> None:
+        def __init__(self, handle: IO[str]) -> None:
             self._handle = handle
 
         def __enter__(self) -> "FailingWriter":
             self._handle.__enter__()
             return self
 
-        def __exit__(self, exc_type, exc, tb) -> bool | None:
-            return self._handle.__exit__(exc_type, exc, tb)
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            tb: TracebackType | None,
+        ) -> None:
+            self._handle.__exit__(exc_type, exc, tb)
 
         def write(self, data: str) -> int:
             # zapisz kawałek, aby w pliku tymczasowym pojawił się częściowy JSON

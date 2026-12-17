@@ -1,41 +1,62 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 import pytest
 
 from bot_core.runtime.strategy_bootstrapper import StrategyBootstrapper
-from bot_core.strategies.catalog import StrategyDefinition
+from bot_core.security.guards import CapabilityGuardInput, USE_GLOBAL_CAPABILITY_GUARD
+from bot_core.strategies.base import StrategyEngine
+from bot_core.strategies.catalog import StrategyCatalog, StrategyDefinition, StrategyEngineSpec
 
 
-class _CatalogStub:
+class _EngineStub(StrategyEngine):
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+def _build_engine(
+    *, name: str, parameters: Mapping[str, object], metadata: Mapping[str, object] | None = None
+) -> StrategyEngine:
+    return _EngineStub(name)
+
+
+class _CatalogStub(StrategyCatalog):
     def __init__(self) -> None:
-        self._specs: dict[str, object] = {
-            "daily_trend_momentum": SimpleNamespace(
+        super().__init__()
+        self.register(
+            StrategyEngineSpec(
+                key="daily_trend_momentum",
+                factory=_build_engine,
                 license_tier="pro",
                 risk_classes=("trend",),
                 required_data=("ohlcv",),
                 risk_hooks=("hook_a",),
                 default_tags=("default",),
                 capability="cap_daily",
-            ),
-            "mean_reversion": SimpleNamespace(
+            )
+        )
+        self.register(
+            StrategyEngineSpec(
+                key="mean_reversion",
+                factory=_build_engine,
                 license_tier="basic",
                 risk_classes=("mean",),
                 required_data=("ohlcv",),
-                risk_hooks=(),
                 default_tags=("legacy",),
-                capability=None,
-            ),
-        }
+            )
+        )
         self.created: list[StrategyDefinition] = []
 
-    def get(self, engine: str) -> object:
-        return self._specs[engine]
-
-    def create(self, definition: StrategyDefinition) -> object:
+    def create(
+        self,
+        definition: StrategyDefinition,
+        *,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
+    ) -> StrategyEngine:
         self.created.append(definition)
-        return {"name": definition.name, "engine": definition.engine}
+        return _EngineStub(definition.name)
 
 
 def _core_config_fixture() -> SimpleNamespace:
@@ -130,14 +151,21 @@ def test_instantiate_maps_definition_to_catalog_create_and_guard(
 
     assert set(registry) == {"main", "legacy_daily", "legacy_mean"}
     assert len(catalog.created) == 3
-    assert all(engine["name"] in registry for engine in registry.values())
+    for name, engine in registry.items():
+        assert isinstance(engine, _EngineStub)
+        assert engine.name == name
     assert len(guard_calls) == 2
     assert all(call[0] == "cap_daily" for call in guard_calls)
 
 
 def test_instantiate_preserves_exception_type_and_message(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FailingCatalog(_CatalogStub):
-        def create(self, definition: StrategyDefinition) -> object:
+        def create(
+            self,
+            definition: StrategyDefinition,
+            *,
+            capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
+        ) -> StrategyEngine:
             raise ValueError(f"factory exploded for {definition.name}")
 
     bootstrapper = StrategyBootstrapper(catalog=_FailingCatalog())
@@ -188,4 +216,5 @@ def test_bootstrap_returns_consistent_definitions_and_registry(
     assert set(result.definitions) == {"main", "legacy_daily", "legacy_mean"}
     assert set(result.strategies) == {"main", "legacy_daily", "legacy_mean"}
     for name, strategy in result.strategies.items():
-        assert strategy["name"] == name
+        assert isinstance(strategy, _EngineStub)
+        assert strategy.name == name

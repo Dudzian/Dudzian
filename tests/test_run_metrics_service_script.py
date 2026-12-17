@@ -8,7 +8,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, TypeGuard
 
 import pytest
 
@@ -38,7 +38,16 @@ from tests._metrics_service_helpers import (
 )
 
 
-pytestmark = [pytest.mark.requires_trading_stubs, pytest.mark.unstable_windows]
+pytestmark = pytest.mark.requires_trading_stubs
+
+
+def _is_configuration_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
+    return isinstance(value, Mapping) and all(isinstance(key, str) for key in value)
+
+
+def _configured_path(value: object) -> Path:
+    assert isinstance(value, (str, Path))
+    return Path(value)
 
 
 def _make_dummy_server(
@@ -242,13 +251,317 @@ def test_metrics_service_tls_config_passed(monkeypatch: pytest.MonkeyPatch, tmp_
     exit_code = run_metrics_service.main(args)
     assert exit_code == 0
     tls = captured_kwargs.get("tls_config")
-    assert tls is not None
+    assert _is_configuration_mapping(tls)
     assert tls["certificate_path"] == cert
     assert tls["private_key_path"] == key
     assert tls["client_ca_path"] == ca
     assert tls["require_client_auth"] is True
 
 
+@pytest.mark.parametrize("requirement_source", ["cli", "abbreviated-cli", "env"])
+def test_metrics_cli_mtls_requires_server_pair(
+    requirement_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", False)
+    ca = tmp_path / "clients.pem"
+    ca.touch()
+    args = ["--print-config-plan", "--tls-client-ca", str(ca)]
+    if requirement_source == "cli":
+        args.append("--tls-require-client-cert")
+    elif requirement_source == "abbreviated-cli":
+        monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_REQUIRE_CLIENT_CERT", "false")
+        args.append("--tls-require-client-cer")
+    else:
+        monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_REQUIRE_CLIENT_CERT", "true")
+
+    with pytest.raises(SystemExit) as error:
+        run_metrics_service.main(args)
+        capsys.readouterr()
+
+    assert error.value.code == 2
+    assert "TLS wymaga jednoczesnego podania --tls-cert oraz --tls-key" in capsys.readouterr().err
+
+
+def test_metrics_cli_mtls_requires_client_ca(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", False)
+    cert = tmp_path / "server.crt"
+    key = tmp_path / "server.key"
+    cert.touch()
+    key.touch()
+
+    with pytest.raises(SystemExit) as error:
+        run_metrics_service.main(
+            [
+                "--print-config-plan",
+                "--tls-cert",
+                str(cert),
+                "--tls-key",
+                str(key),
+                "--tls-require-client-cert",
+            ]
+        )
+        capsys.readouterr()
+
+    assert error.value.code == 2
+    assert "--tls-require-client-cert wymaga podania --tls-client-ca" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "disabled_paths",
+    [("CERT",), ("KEY",), ("CERT", "KEY")],
+    ids=["certificate", "key", "both"],
+)
+def test_metrics_cli_requires_configured_tls_with_disabled_path_override(
+    disabled_paths: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = tmp_path / "core.yaml"
+    config.write_text(
+        textwrap.dedent(
+            """\
+            runtime:
+              metrics_service:
+                tls:
+                  enabled: true
+                  certificate_path: server.crt
+                  private_key_path: server.key
+            """
+        ),
+        encoding="utf-8",
+    )
+    for filename in ("server.crt", "server.key"):
+        (tmp_path / filename).touch()
+    for path in disabled_paths:
+        monkeypatch.setenv(f"RUN_METRICS_SERVICE_TLS_{path}", "off")
+
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", True)
+
+    def unexpected_factory(**kwargs: object) -> None:
+        pytest.fail("Incomplete TLS configuration reached the server factory")
+
+    monkeypatch.setattr(run_metrics_service, "_build_server", unexpected_factory)
+    with pytest.raises(SystemExit) as error:
+        run_metrics_service.main(["--core-config", str(config), "--print-config-plan"])
+
+    assert error.value.code == 2
+    assert "TLS wymaga jednoczesnego podania --tls-cert oraz --tls-key" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("ca_source", ["cli", "env", "core"])
+def test_metrics_cli_requires_server_pair_when_only_ca_is_configured(
+    ca_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ca = tmp_path / "clients.pem"
+    ca.touch()
+    args = ["--print-config-plan"]
+    if ca_source == "cli":
+        args.extend(["--tls-client-ca", str(ca)])
+    elif ca_source == "env":
+        monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_CLIENT_CA", str(ca))
+    else:
+        config = tmp_path / "core.yaml"
+        config.write_text(
+            "runtime:\n  metrics_service:\n    tls:\n      client_ca_path: clients.pem\n",
+            encoding="utf-8",
+        )
+        args.extend(["--core-config", str(config)])
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", True)
+
+    def unexpected_factory(**kwargs: object) -> None:
+        pytest.fail("CA-only TLS configuration reached the server factory")
+
+    monkeypatch.setattr(run_metrics_service, "_build_server", unexpected_factory)
+    with pytest.raises(SystemExit) as error:
+        run_metrics_service.main(args)
+
+    assert error.value.code == 2
+    assert "TLS wymaga jednoczesnego podania --tls-cert oraz --tls-key" in capsys.readouterr().err
+
+
+def test_metrics_cli_keeps_inherited_server_pair_when_replacing_only_ca(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", False)
+    config = tmp_path / "core.yaml"
+    config.write_text(
+        textwrap.dedent(
+            """\
+            runtime:
+              metrics_service:
+                tls:
+                  enabled: true
+                  certificate_path: server.crt
+                  private_key_path: server.key
+                  client_ca_path: clients.pem
+                  require_client_auth: true
+            """
+        ),
+        encoding="utf-8",
+    )
+    cert = tmp_path / "server.crt"
+    key = tmp_path / "server.key"
+    cli_ca = tmp_path / "cli-clients.pem"
+    for path in (cert, key, cli_ca):
+        path.touch()
+    monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_CLIENT_CA", str(tmp_path / "env-clients.pem"))
+
+    assert (
+        run_metrics_service.main(
+            ["--core-config", str(config), "--tls-client-ca", str(cli_ca), "--print-config-plan"]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    tls = plan["tls"]
+    assert Path(tls["certificate"]["path"]) == cert
+    assert Path(tls["private_key"]["path"]) == key
+    assert Path(tls["client_ca"]["path"]) == cli_ca
+    assert tls["require_client_auth"] is True
+    sources = plan["parameter_sources"]
+    assert sources["tls_cert"] == sources["tls_key"] == "core_config"
+    assert sources["tls_client_ca"] == "cli"
+
+
+def test_metrics_cli_combines_declared_ca_with_cli_server_pair(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "core.yaml"
+    config.write_text(
+        "runtime:\n  metrics_service:\n    tls:\n      client_ca_path: clients.pem\n",
+        encoding="utf-8",
+    )
+    ca = tmp_path / "clients.pem"
+    cert = tmp_path / "server.crt"
+    key = tmp_path / "server.key"
+    for path in (ca, cert, key):
+        path.touch()
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", False)
+
+    assert (
+        run_metrics_service.main(
+            [
+                "--core-config",
+                str(config),
+                "--tls-cert",
+                str(cert),
+                "--tls-key",
+                str(key),
+                "--print-config-plan",
+            ]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    assert Path(plan["tls"]["client_ca"]["path"]) == ca
+    assert plan["parameter_sources"]["tls_client_ca"] == "core_config"
+
+
+def test_metrics_cli_refuses_to_disable_inherited_client_auth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "core.yaml"
+    config.write_text(
+        textwrap.dedent(
+            """\
+            runtime:
+              metrics_service:
+                tls:
+                  enabled: true
+                  certificate_path: server.crt
+                  private_key_path: server.key
+                  client_ca_path: clients.pem
+                  require_client_auth: true
+            """
+        ),
+        encoding="utf-8",
+    )
+    for filename in ("server.crt", "server.key", "clients.pem"):
+        (tmp_path / filename).touch()
+    monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_REQUIRE_CLIENT_CERT", "false")
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", True)
+
+    def unexpected_factory(**kwargs: object) -> None:
+        pytest.fail("Contradictory mTLS configuration reached the server factory")
+
+    monkeypatch.setattr(run_metrics_service, "_build_server", unexpected_factory)
+    with pytest.raises(SystemExit) as error:
+        run_metrics_service.main(["--core-config", str(config), "--print-config-plan"])
+
+    assert error.value.code == 2
+    assert "wymaga uwierzytelniania klientów TLS" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("override_ca", [False, True], ids=["inherited-ca", "env-ca"])
+def test_metrics_cli_tls_rotation_preserves_client_auth(
+    override_ca: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(run_metrics_service, "METRICS_RUNTIME_AVAILABLE", False)
+    config = tmp_path / "core.yaml"
+    config.write_text(
+        textwrap.dedent(
+            """\
+            runtime:
+              metrics_service:
+                tls:
+                  enabled: true
+                  certificate_path: base.crt
+                  private_key_path: base.key
+                  client_ca_path: clients.pem
+                  require_client_auth: true
+            """
+        ),
+        encoding="utf-8",
+    )
+    cert = tmp_path / "rotated.crt"
+    key = tmp_path / "rotated.key"
+    ca = tmp_path / ("rotated-clients.pem" if override_ca else "clients.pem")
+    for path in (cert, key, ca, tmp_path / "base.crt", tmp_path / "base.key"):
+        path.touch()
+    if override_ca:
+        monkeypatch.setenv("RUN_METRICS_SERVICE_TLS_CLIENT_CA", str(ca))
+
+    assert (
+        run_metrics_service.main(
+            [
+                "--core-config",
+                str(config),
+                "--tls-cert",
+                str(cert),
+                "--tls-key",
+                str(key),
+                "--print-config-plan",
+            ]
+        )
+        == 0
+    )
+
+    plan = json.loads(capsys.readouterr().out)
+    tls = plan["tls"]
+    assert tls["require_client_auth"] is True
+    assert Path(tls["certificate"]["path"]) == cert
+    assert Path(tls["private_key"]["path"]) == key
+    assert Path(tls["client_ca"]["path"]) == ca
+    sources = plan["parameter_sources"]
+    assert sources["tls_cert"] == sources["tls_key"] == "cli"
+    assert sources["tls_require_client_cert"] == "core_config"
+    assert sources["tls_client_ca"] == ("env" if override_ca else "core_config")
+
+
+# This existing exclusion is limited to the POSIX mode-bit assertion.
+@pytest.mark.unstable_windows
 def test_tls_key_permissions_warning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
 ) -> None:
@@ -379,6 +692,8 @@ def test_metrics_service_print_risk_profiles(capsys: pytest.CaptureFixture[str])
     assert "conservative" in payload["risk_profiles"]
 
 
+# This existing exclusion is limited to the POSIX mode-bit assertion.
+@pytest.mark.unstable_windows
 def test_metrics_service_fail_on_security_warnings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -389,6 +704,7 @@ def test_metrics_service_fail_on_security_warnings(
     key = tmp_path / "server.key"
     cert.write_text("cert", encoding="utf-8")
     key.write_text("key", encoding="utf-8")
+    key.chmod(0o644)
 
     dummy_server = _make_dummy_server(
         jsonl_path=jsonl_path,
@@ -622,13 +938,14 @@ def test_metrics_service_core_config_applies_settings(
     assert captured_kwargs["port"] == 60123
     assert captured_kwargs["history_size"] == 2048
     assert captured_kwargs["enable_logging_sink"] is False
-    assert Path(captured_kwargs["jsonl_path"]) == telemetry_jsonl
+    assert _configured_path(captured_kwargs["jsonl_path"]) == telemetry_jsonl
     assert captured_kwargs["enable_ui_alerts"] is True
-    assert Path(captured_kwargs["ui_alerts_jsonl_path"]) == ui_alerts_jsonl
+    assert _configured_path(captured_kwargs["ui_alerts_jsonl_path"]) == ui_alerts_jsonl
     tls_kwargs = captured_kwargs["tls_config"]
-    assert Path(tls_kwargs["certificate_path"]) == cert_path
-    assert Path(tls_kwargs["private_key_path"]) == key_path
-    assert Path(tls_kwargs["client_ca_path"]) == ca_path
+    assert _is_configuration_mapping(tls_kwargs)
+    assert _configured_path(tls_kwargs["certificate_path"]) == cert_path
+    assert _configured_path(tls_kwargs["private_key_path"]) == key_path
+    assert _configured_path(tls_kwargs["client_ca_path"]) == ca_path
     assert tls_kwargs["require_client_auth"] is True
 
 
@@ -959,7 +1276,7 @@ def test_ui_alert_cli_options_forwarded(monkeypatch: pytest.MonkeyPatch, tmp_pat
     exit_code = run_metrics_service.main(args)
     assert exit_code == 0
     ui_config = captured_kwargs.get("ui_alerts_config")
-    assert ui_config is not None
+    assert _is_configuration_mapping(ui_config)
     assert ui_config["reduce_mode"] == "disable"
     assert ui_config["overlay_mode"] == "enable"
     assert ui_config["reduce_motion_alerts"] is False
@@ -979,12 +1296,14 @@ def test_ui_alert_cli_options_forwarded(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert ui_config["jank_severity_spike"] == "major"
     assert ui_config["jank_severity_critical"] == "critical"
     assert ui_config["jank_critical_over_ms"] == pytest.approx(8.5)
-    assert ui_config["audit"]["requested"] == "auto"
-    assert ui_config["audit"]["backend"] == "file"
-    assert ui_config["audit"]["directory"] == str(audit_dir)
-    assert ui_config["audit"]["pattern"] == "custom-%Y.jsonl"
-    assert ui_config["audit"]["retention_days"] == 7
-    assert ui_config["audit"]["fsync"] is True
+    audit_config = ui_config["audit"]
+    assert _is_configuration_mapping(audit_config)
+    assert audit_config["requested"] == "auto"
+    assert audit_config["backend"] == "file"
+    assert audit_config["directory"] == str(audit_dir)
+    assert audit_config["pattern"] == "custom-%Y.jsonl"
+    assert audit_config["retention_days"] == 7
+    assert audit_config["fsync"] is True
     assert captured_kwargs.get("ui_alerts_audit_dir") == audit_dir
     assert captured_kwargs.get("ui_alerts_audit_pattern") == "custom-%Y.jsonl"
     assert captured_kwargs.get("ui_alerts_audit_retention_days") == 7
@@ -1027,9 +1346,9 @@ def test_ui_alerts_audit_memory_note_when_file_backend_missing(
     assert exit_code == 0
 
     ui_config = captured_kwargs.get("ui_alerts_config")
-    assert ui_config is not None
+    assert _is_configuration_mapping(ui_config)
     audit_config = ui_config.get("audit")
-    assert audit_config is not None
+    assert _is_configuration_mapping(audit_config)
     assert audit_config["requested"] == "auto"
     assert audit_config["backend"] == "memory"
     assert audit_config.get("note") == "file_backend_unavailable"
@@ -1253,8 +1572,10 @@ def test_build_server_uses_memory_audit_when_file_backend_missing(
     )
 
     assert server is not None
-    audit_config = captured_kwargs.get("ui_alerts_config", {}).get("audit")
-    assert audit_config is not None
+    ui_config = captured_kwargs.get("ui_alerts_config")
+    assert _is_configuration_mapping(ui_config)
+    audit_config = ui_config.get("audit")
+    assert _is_configuration_mapping(audit_config)
     assert audit_config["backend"] == "memory"
     assert audit_config.get("note") == "file_backend_unavailable"
 

@@ -2219,7 +2219,7 @@ PROJECT_DEPENDENCY_SPECS_18_1: Final[list[str]] = [
     "joblib>=1.3",
     "scipy>=1.16",
     "lightgbm>=4.6",
-    "cc" + "xt" + ">=4.0.0,<5",
+    "cc" + "xt" + "==4.5.64",
     "key" + "ring" + ">=24.3",
     "secretstorage>=3.3; platform_system == 'Linux'",
     "requests>=2.31",

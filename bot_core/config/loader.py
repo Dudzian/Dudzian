@@ -2401,47 +2401,70 @@ def _load_market_intel_config(
     return MarketIntelConfig(**config_kwargs)  # type: ignore[arg-type]
 
 
-def _load_service_tokens(raw_value: Any) -> tuple[ServiceTokenConfig, ...]:
-    if raw_value in (None, ""):
+_SERVICE_TOKEN_TEXT_ALIASES = {
+    "token_id": ("token_id", "id"),
+    "token_env": ("token_env", "env", "token_env_var"),
+    "token_value": ("token_value", "value"),
+    "token_hash": ("token_hash", "hash"),
+}
+_SERVICE_TOKEN_ENTRY_FIELDS = frozenset({"scopes"}).union(*_SERVICE_TOKEN_TEXT_ALIASES.values())
+
+
+def _service_token_text(entry: Mapping[str, object], *aliases: str, context: str) -> str | None:
+    value: str | None = None
+    for field in aliases:
+        raw = entry.get(field)
+        if raw is not None and not isinstance(raw, str):
+            raise ValueError(f"{context}.{field} musi być tekstem")
+        value = value or raw
+    return value or None
+
+
+def _load_service_tokens(
+    raw_value: object, *, context: str = "rbac_tokens", strict: bool = False
+) -> tuple[ServiceTokenConfig, ...]:
+    if raw_value is None or raw_value is False:
         return ()
-    entries = raw_value
-    if isinstance(entries, Mapping):
-        entries = [entries]
+    if isinstance(raw_value, Mapping):
+        entries: Sequence[object] = (raw_value,)
+    elif isinstance(raw_value, (list, tuple)):
+        entries = raw_value
+    else:
+        raise ValueError(f"{context} musi być mapą lub listą map")
     tokens: list[ServiceTokenConfig] = []
-    for entry in entries or ():
+    for index, entry in enumerate(entries, start=1):
+        entry_context = f"{context}[{index}]"
         if not isinstance(entry, Mapping):
-            continue
-        token_id = str(entry.get("token_id") or entry.get("id") or "").strip()
-        if not token_id:
-            raise ValueError("Każdy wpis rbac_tokens wymaga pola token_id")
-        token_env = _normalize_env_var(
-            entry.get("token_env") or entry.get("env") or entry.get("token_env_var")
-        )
-        token_value = entry.get("token_value") or entry.get("value")
-        if token_value in (None, ""):
-            token_value = None
-        else:
-            token_value = str(token_value)
-        token_hash = entry.get("token_hash") or entry.get("hash")
-        if token_hash in (None, ""):
-            token_hash = None
-        else:
-            token_hash = str(token_hash)
-        scopes_raw = entry.get("scopes") or ()
-        if isinstance(scopes_raw, str):
-            scopes_iter = [scopes_raw]
-        else:
-            scopes_iter = list(scopes_raw)
-        scopes = tuple(
-            str(scope).strip() for scope in scopes_iter if isinstance(scope, str) and scope.strip()
-        )
+            raise ValueError(f"{entry_context} musi być mapą")
+        if strict and not _SERVICE_TOKEN_ENTRY_FIELDS.issuperset(entry):
+            raise ValueError(f"{entry_context} zawiera nieobsługiwane pole")
+        text_fields = {
+            name: _service_token_text(entry, *aliases, context=entry_context)
+            for name, aliases in _SERVICE_TOKEN_TEXT_ALIASES.items()
+        }
+        token_id = text_fields["token_id"]
+        if token_id is None or not token_id.strip():
+            raise ValueError(f"{entry_context} wymaga pola token_id")
+        scopes = entry.get("scopes", ())
+        if scopes is None and not strict:
+            scopes = ()
+        elif isinstance(scopes, str):
+            scopes = (scopes,)
+        if (
+            not isinstance(scopes, (list, tuple))
+            or (strict and "scopes" in entry and not scopes)
+            or any(not isinstance(scope, str) or not scope.strip() for scope in scopes)
+        ):
+            raise ValueError(
+                f"{entry_context}.scopes wymaga niepustego tekstu lub niepustej listy takich wpisów"
+            )
         tokens.append(
             ServiceTokenConfig(
-                token_id=token_id,
-                token_env=token_env,
-                token_value=token_value,
-                token_hash=token_hash,
-                scopes=scopes,
+                token_id=token_id.strip(),
+                token_env=_normalize_env_var(text_fields["token_env"]),
+                token_value=text_fields["token_value"],
+                token_hash=text_fields["token_hash"],
+                scopes=tuple(scope.strip() for scope in scopes),
             )
         )
     return tuple(tokens)
@@ -2728,7 +2751,11 @@ def _load_metrics_service(
             kwargs["auth_token"] = file_token
 
     if "rbac_tokens" in available_fields:
-        kwargs["rbac_tokens"] = _load_service_tokens(metrics_raw.get("rbac_tokens"))
+        kwargs["rbac_tokens"] = _load_service_tokens(
+            metrics_raw.get("rbac_tokens"),
+            context="runtime.metrics_service.rbac_tokens",
+            strict=True,
+        )
 
     if "grpc_metadata" in available_fields:
         raw_metadata = metrics_raw.get("grpc_metadata")
@@ -2788,10 +2815,13 @@ def _load_metrics_service(
             metrics_raw.get("ui_alerts_risk_profiles_file"), base_dir=base_dir
         )
 
-    # Opcjonalne: konfiguracja TLS (jeśli dataclass TLS jest dostępny i pole istnieje)
-    if "tls" in available_fields and MetricsServiceTlsConfig is not None:
-        tls_raw = metrics_raw.get("tls") or {}
-        if isinstance(tls_raw, Mapping) and tls_raw:
+    if "tls" in metrics_raw:
+        tls_raw = metrics_raw["tls"]
+        if not isinstance(tls_raw, Mapping):
+            raise ValueError("Konfiguracja runtime.metrics_service.tls musi być mapą")
+        if "tls" not in available_fields or MetricsServiceTlsConfig is None:
+            raise ValueError("Ta wersja MetricsService nie obsługuje konfiguracji TLS")
+        if tls_raw:
             certificate_raw = _normalize_runtime_path(
                 tls_raw.get("certificate_path"), base_dir=base_dir
             )
@@ -2801,12 +2831,25 @@ def _load_metrics_service(
             client_ca_raw = _normalize_runtime_path(
                 tls_raw.get("client_ca_path"), base_dir=base_dir
             )
+            require_client_auth = tls_raw.get("require_client_auth", False)
+            tls_enabled = tls_raw.get(
+                "enabled",
+                bool(certificate_raw or private_key_raw or client_ca_raw or require_client_auth),
+            )
+            if not isinstance(tls_enabled, bool) or not isinstance(require_client_auth, bool):
+                raise ValueError(
+                    "runtime.metrics_service.tls wymaga wartości logicznych enabled i require_client_auth"
+                )
+            if require_client_auth and not tls_enabled:
+                raise ValueError(
+                    "runtime.metrics_service.tls.require_client_auth wymaga włączonego TLS"
+                )
             kwargs["tls"] = MetricsServiceTlsConfig(
-                enabled=bool(tls_raw.get("enabled", False)),
+                enabled=tls_enabled,
                 certificate_path=certificate_raw,
                 private_key_path=private_key_raw,
                 client_ca_path=client_ca_raw,
-                require_client_auth=bool(tls_raw.get("require_client_auth", False)),
+                require_client_auth=require_client_auth,
                 private_key_password_env=_normalize_env_var(
                     tls_raw.get("private_key_password_env")
                 ),
@@ -3076,7 +3119,11 @@ def _load_risk_service(
         kwargs["auth_token"] = str(auth_value) if auth_value not in (None, "") else None
 
     if "rbac_tokens" in available_fields:
-        kwargs["rbac_tokens"] = _load_service_tokens(risk_raw.get("rbac_tokens"))
+        kwargs["rbac_tokens"] = _load_service_tokens(
+            risk_raw.get("rbac_tokens"),
+            context="runtime.risk_service.rbac_tokens",
+            strict=True,
+        )
 
     if "profiles" in available_fields:
         profiles_raw = risk_raw.get("profiles") or ()

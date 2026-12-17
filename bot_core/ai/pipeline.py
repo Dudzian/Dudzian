@@ -885,7 +885,8 @@ def register_model_artifact(
 
     repository_base = repository_root or artifact_path.parent
     repository = FilesystemModelRepository(repository_base)
-    inference = DecisionModelInference(repository)
+    factory = getattr(orchestrator, "create_inference", None)
+    inference = factory(repository) if callable(factory) else DecisionModelInference(repository)
     # load_weights expects a path relative to repository root when str provided
     path_obj = Path(artifact_path)
     try:
