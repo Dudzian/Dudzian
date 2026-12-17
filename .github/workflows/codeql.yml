@@ -222,7 +222,38 @@ jobs:
               return indexed
 
 
-          def analyze(run, revision):
+          def classify(result):
+              kind = result.get("kind", "fail")
+              require(kind in ("fail", "pass", "notApplicable", "informational", "open", "review"))
+              level = result.get("level", "warning")
+              require(level in ("error", "warning", "note", "none"))
+              require((kind == "fail") == (level != "none"))
+              baseline = result.get("baselineState", "unspecified")
+              if "baselineState" in result:
+                  require(baseline in ("new", "updated", "unchanged", "absent"))
+              entries = result.get("suppressions", [])
+              require(isinstance(entries, list))
+              states = set()
+              for i, item in enumerate(entries):
+                  require(isinstance(item, dict) and item not in entries[:i])
+                  require(item["kind"] in ("inSource", "external"))
+                  if "status" in item:
+                      require(item["status"] in ("accepted", "underReview", "rejected"))
+                  states.add(item.get("status", "unspecified"))
+              if baseline == "absent":
+                  group = "absent"
+              elif kind in ("review", "open") or states - {"rejected"}:
+                  group = "review"
+              elif kind == "fail":
+                  group = "reported_violation"
+              else:
+                  group = "non_violation"
+              return kind, baseline, states, group
+
+
+          def analyze(run, revision, totals):
+              global reason
+              reason = "RULE_INVENTORY"
               # Only self-contained runs can establish completeness.
               require(run.get("externalPropertyFileReferences", {}) == {})
               tool = run["tool"]
@@ -243,21 +274,37 @@ jobs:
                           guids.add(guid)
                   descriptors.extend(r for r in rules if r["id"] == QUERY)
               target, = descriptors
+              reason = "INVOCATION"
               invocations = run["invocations"]
               require(isinstance(invocations, list) and invocations)
               for invocation in invocations:
                   check_invocation(tool, target, invocation)
+              reason = "RESULTS"
               results = run["results"]
               require(isinstance(results, list))
               count = 0
               for result in results:
+                  reason = "RULE_REFERENCE"
                   matched = rule_for(tool, result) is target
+                  reason = "RESULT_SEMANTICS"
+                  kind, baseline, states, group = classify(result)
+                  reason = "PRIMARY_LOCATION"
+                  hits = 0
                   locations = result["locations"]
                   require(isinstance(locations, list) and locations)
                   for site in locations:
                       artifact = site["physicalLocation"]["artifactLocation"]
                       path = artifact_path(run, artifact)
-                      count += int(matched and path.as_posix() == TARGET)
+                      hits += int(matched and path.as_posix() == TARGET)
+                  if hits:
+                      count += hits
+                      totals["locations"][group] += hits
+                      totals["results"][group] += 1
+                      totals["kinds"][kind] += 1
+                      totals["baseline"][baseline] += 1
+                      for state in states:
+                          totals["suppressions"][state] += 1
+              reason = "PROVENANCE"
               # A descriptor in another run and CI environment variables alone are insufficient.
               provenance, = run["versionControlProvenance"]
               require(provenance["revisionId"] == revision)
@@ -270,32 +317,43 @@ jobs:
 
 
           def summary():
+              global reason
+              source, actual, tree = checkout()
+              identity.update(source_head=source, analysis_revision=actual, tree=tree)
+              reason = "SARIF_FILES"
               directory = Path(os.environ["SARIF_DIRECTORY"])
               require(directory.is_absolute())
               files = sorted(directory.glob("*.sarif"))
               require(files)
-              source, actual, tree = checkout()
+              groups = ("reported_violation", "non_violation", "review", "absent")
+              totals = dict(locations=dict.fromkeys(groups, 0), results=dict.fromkeys(groups, 0),
+                            kinds=dict.fromkeys(("fail", "pass", "notApplicable", "informational", "review", "open"), 0),
+                            baseline=dict.fromkeys(("new", "updated", "unchanged", "absent", "unspecified"), 0),
+                            suppressions=dict.fromkeys(("accepted", "underReview", "rejected", "unspecified"), 0))
               total = 0
               runs = 0
               for path in files:
+                  reason = "SARIF_DOCUMENT"
                   require(path.is_file() and not path.is_symlink())
                   doc = json.loads(path.read_bytes(), object_pairs_hook=unique)
                   require(doc["version"] == "2.1.0" and isinstance(doc["runs"], list) and doc["runs"])
                   require(doc.get("inlineExternalProperties", []) == [])
                   for run in doc["runs"]:
-                      total += analyze(run, actual)
+                      total += analyze(run, actual, totals)
                       runs += 1
-              return dict(status="COMPLETE", source_head=source, analysis_revision=actual, tree=tree,
+              return dict(status="COMPLETE", **identity, counts=totals, reason="NONE",
                           runs=runs, rule_present=True, unresolved_locations=False, target_location_count=total)
 
 
+          identity = {}
+          reason = "CHECKOUT"
           try:
               result = summary()
           except Exception:
-              result = dict(status="INCONCLUSIVE", rule_present=False, unresolved_locations=True,
+              result = dict(status="INCONCLUSIVE", reason=reason, **identity, counts=None, rule_present=None, unresolved_locations=True,
                             target_location_count=None)
           destination = Path(os.environ["RUNNER_TEMP"]) / "codeql-alert-54-summary.json"
-          destination.write_text(json.dumps(dict(schema_version=2, rule_id=QUERY, target=TARGET, **result)) + "\n")
+          destination.write_text(json.dumps(dict(schema_version=3, qualification="UNQUALIFIED", rule_id=QUERY, target=TARGET, **result)) + "\n")
           print(result["status"])
           PY
       - name: Udostępnij ograniczone potwierdzenie analizy alertu 54

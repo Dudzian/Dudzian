@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import importlib
 import io
 import logging
@@ -116,6 +116,46 @@ def _relation(first, second):
         return "ROOT_IDENTITY_UNRESOLVED"
 
 
+def _failure(error):
+    # No paths, SIDs, credentials, exception messages or arbitrary error codes.
+    stage = "UNCLASSIFIED"
+    stages = {
+        fs._qualify.__code__: "OBJECT_IDENTITY",
+        fs._qualify_volume.__code__: "VOLUME",
+        fs._qualify_acl.__code__: "ACL_QUERY",
+        fs.pinned_directory.__wrapped__.__code__: "PIN_DIRECTORY",
+        trusted_key._windows_key_descriptor.__wrapped__.__code__: "KEY_HANDLE",
+        read_trusted_hmac_key.__code__: "KEY_READER",
+    }
+    for _ in range(5):
+        if error is None:
+            break
+        if type(error) is fs.LocalSigningCustodyError:
+            code = acl_code(error)
+            if code != "NTFS_ACL_UNKNOWN_QUERY":
+                return code
+        for frame in _frames(error):
+            stage = stages.get(frame.f_code, stage)
+        number = getattr(error, "winerror", None)
+        if type(number) is int:
+            return (
+                stage
+                + "_"
+                + {
+                    2: "MISSING",
+                    5: "ACCESS_DENIED",
+                    32: "SHARING",
+                    1307: "INVALID_OWNER",
+                    1314: "PRIVILEGE",
+                    1168: "NOT_FOUND",
+                }.get(number, "SYSTEM")
+            )
+        if isinstance(error, OSError):
+            return stage + "_OS_ERROR"
+        error = error.__cause__ or error.__context__
+    return stage
+
+
 def _probe(root: str | None) -> str:
     if not root:
         return "DIAGNOSTIC_INCOMPLETE"
@@ -126,6 +166,7 @@ def _probe(root: str | None) -> str:
         except TrustedUpdateKeyError as error:
             code = acl_code(error.__context__ or error)
             if code == "NTFS_ACL_UNKNOWN_QUERY":
+                print("KEY_READ", _failure(error), flush=True)
                 return "UNKNOWN"
             print(code, flush=True)
             return "UNEXPECTED_DENIAL"
@@ -150,7 +191,8 @@ def _compare():
             status = _probe(root)
             if status not in ("READ_OK", "UNEXPECTED_DENIAL", "DIAGNOSTIC_INCOMPLETE", "UNKNOWN"):
                 status = "UNKNOWN"
-        except Exception:
+        except Exception as exc:
+            print("ROOT_FIXTURE_OR_CLEANUP", _failure(exc), flush=True)
             status = "DIAGNOSTIC_INCOMPLETE"
         results.append(status)
         print(label, status, flush=True)
@@ -216,8 +258,10 @@ def _require_denial(path: Path, kind: str) -> str:
     raise AssertionError("Unsafe synthetic key accepted")
 
 
-def _negative(root, kind, security):
+def _negative(root, kind, security, progress):
+    progress[0] = "FIXTURE"
     path = write_test_key(root / "key", b"utf8:synthetic")
+    progress[0] = "BASELINE_READ"
     _require(read_trusted_hmac_key(path) == b"synthetic" and path.stat().st_nlink == 1)
     target = {"ancestor": root, "parent": path.parent}.get(kind, path)
     alias = root / "alias"
@@ -247,6 +291,7 @@ def _negative(root, kind, security):
             tuple(acl.GetAce(i) for i in range(acl.GetAceCount())),
         )
 
+    progress[0] = "MUTATION"
     if kind == "hardlink":
         os.link(path, alias)
     elif kind == "missing":
@@ -285,8 +330,11 @@ def _negative(root, kind, security):
             actual = descriptor().GetSecurityDescriptorDacl()
             _require(actual.GetAceCount() == count + 1)
             _require(any(actual.GetAce(i) == ((0, 0), mask, sid) for i in range(count + 1)))
+    progress[0] = "FIXTURE_STATE"
     before = state()
+    progress[0] = "DENIAL"
     result = _require_denial(probe, kind)
+    progress[0] = "STABILITY"
     _require(before == state())
     return result
 
@@ -295,38 +343,48 @@ def _refuse_unsafe_key() -> None:
     security = importlib.import_module("win32security")
     failed = False
     for kind in ("file", "parent", "ancestor", "owner", "hardlink", "junction", "missing", "read"):
+        progress = ["TEMP"]
         try:
             with tempfile.TemporaryDirectory() as folder:
-                result = _negative(Path(folder), kind, security)
+                result = _negative(Path(folder), kind, security, progress)
+                progress[0] = "CLEANUP"
             _require(result == "EXPECTED_DENIAL_CONFIRMED")
-        except Exception:
+        except Exception as exc:
+            print(kind, progress[0], _failure(exc), flush=True)
             failed = True
             result = "DIAGNOSTIC_INCOMPLETE"
         print(kind, result, flush=True)
     _require(not failed)
 
 
-def _digest(value):
+def _witness(value, key):
     _require(isinstance(value, str) and len(value) == 64)
-    return hashlib.sha256(value.encode()).digest()
+    _require(len(key) == 32)
+    return hmac.digest(key, b"vault-probe-v1\0" + value.encode(), "sha256")
 
 
-def _owned_cleanup(native, service, expected, observed=None):
+def _owned_cleanup(native, service, expected, key, observed=None, progress=None):
     # WinVaultKeyring.delete_password also visits the compound name. The probe
     # never creates that second entry, so never issue a delete against it.
     raw = native._read_credential(service)
     if raw is not None:
         _require(raw["UserName"] == "owner")
         value = raw.value
-        _require(_digest(value) == expected)
+        _require(hmac.compare_digest(_witness(value, key), expected))
         if observed is not None:
             observed.append(value)
+        if progress is not None:
+            progress[0] = "DELETE"
         native._delete_password(service)
+    if progress is not None:
+        progress[0] = "VERIFY_ABSENCE"
     _require(native._read_credential(service) is None)
     _require(native._read_credential("owner@" + service) is None)
+    _require(native._read_credential("other@" + service) is None)
 
 
-def _worker(service: str, action: str, expected: bytes, connection) -> None:
+def _worker(service: str, action: str, expected: bytes, connection, key: bytes) -> None:
+    phase = "BACKEND"
     log = io.StringIO()
     values: list[str] = []
     failed = False
@@ -339,40 +397,57 @@ def _worker(service: str, action: str, expected: bytes, connection) -> None:
             native = importlib.import_module("keyring.backends.Windows").WinVaultKeyring()
             native.persist = "session"
             keyring.set_keyring(native)
+            phase = "CHECK_EMPTY"
             if action == "empty":
                 for prefix in ("", "owner@", "other@"):
                     _require(native._read_credential(prefix + service) is None)
+                phase = "EMPTY_IPC"
                 connection.send_bytes(expected)
             elif action == "cleanup":
-                _owned_cleanup(native, service, expected, values)
+                cleanup = ["OWNERSHIP"]
+                try:
+                    _owned_cleanup(native, service, expected, key, values, cleanup)
+                finally:
+                    phase = cleanup[0]
+                phase = "CLEANUP_IPC"
                 connection.send_bytes(expected)
             else:
                 _require(action in ("write", "read", "restart"))
                 if action == "write":
                     _require(read_existing_password(service, "owner") is None)
+                    for prefix in ("", "owner@", "other@"):
+                        _require(native._read_credential(prefix + service) is None)
                     original = secrets.token_hex(32)
                     values.append(original)
-                    expected = _digest(original)
+                    expected = _witness(original, key)
+                    phase = "DEPOSIT_IPC"
                     # Deposit only a cleanup witness before any write. The
                     # parent requires an independent zero exit for success.
                     connection.send_bytes(expected)
+                    phase = "CREATE"
                     native.set_password(service, "owner", original)
+                phase = "READ"
                 value = read_existing_password(service, "owner")
                 if isinstance(value, str) and value:
                     values.append(value)
-                _require(_digest(value) == expected)
+                _require(hmac.compare_digest(_witness(value, key), expected))
                 if action == "write":
                     _require(value == original)
+                phase = "OTHER_USER"
                 _require(read_existing_password(service, "other") is None)
+                phase = "DISABLED"
                 disabled = importlib.import_module("keyring.backends.fail").Keyring()
                 keyring.set_keyring(disabled)
                 _require(read_existing_password(service, "owner") is None)
                 if action != "write":
+                    phase = "REPLY_IPC"
                     connection.send_bytes(expected)
     except BaseException:
         failed = True
     finally:
         try:
+            if not failed:
+                phase = "REDACTION"
             for secret in values:
                 _require(secret not in log.getvalue())
                 _require(all(secret not in item for item in (*sys.argv, *os.environ.values())))
@@ -380,6 +455,7 @@ def _worker(service: str, action: str, expected: bytes, connection) -> None:
             failed = True
         connection.close()
     if failed:
+        print("VAULT_WORKER", phase, flush=True)
         raise SystemExit(1)
 
 
@@ -397,6 +473,8 @@ def _finish(proc):
 
 
 def _batch(ctx, service, action, witness, count=1):
+    _require(action in ("empty", "write", "read", "restart", "cleanup"))
+    print("VAULT_BEGIN", action, flush=True)
     jobs = []
     unexpected = False
     deadline = time.monotonic() + 45
@@ -404,7 +482,9 @@ def _batch(ctx, service, action, witness, count=1):
         for _ in range(count):
             reader, writer = ctx.Pipe(duplex=False)
             try:
-                proc = ctx.Process(target=_worker, args=(service, action, witness[0], writer))
+                proc = ctx.Process(
+                    target=_worker, args=(service, action, witness[0], writer, witness[1])
+                )
                 proc.start()
                 jobs.append((proc, reader))
             except BaseException:
@@ -414,24 +494,32 @@ def _batch(ctx, service, action, witness, count=1):
                 writer.close()
         for proc, reader in jobs:
             proc.join(max(0, deadline - time.monotonic()))
-            _require(proc.exitcode == 0)
+            print(
+                "VAULT_EXIT",
+                action,
+                "TIMEOUT" if proc.exitcode is None else "ZERO" if proc.exitcode == 0 else "NONZERO",
+                flush=True,
+            )
+            if proc.exitcode != 0:
+                unexpected = True
     finally:
         for proc, reader in jobs:
             try:
                 _finish(proc)
+                print("VAULT_REAPED", action, flush=True)
                 _require(reader.poll(1))
                 packet = reader.recv_bytes(32)
                 _require(len(packet) == 32)
                 if action == "write":
                     witness[0] = packet
                 else:
-                    _require(packet == witness[0])
+                    _require(hmac.compare_digest(packet, witness[0]))
                 # All writers have been closed. Anything except EOF is invalid.
                 _require(reader.poll(1))
                 try:
                     reader.recv_bytes(32)
                 except EOFError:
-                    pass
+                    print("VAULT_IPC_COMPLETE", action, flush=True)
                 else:
                     raise ValueError("Unexpected packet")
             except Exception:
@@ -442,12 +530,15 @@ def _batch(ctx, service, action, witness, count=1):
                 except Exception:
                     unexpected = True
         _require(not unexpected)
+    print("VAULT_COMPLETE", action, flush=True)
 
 
 def _vault() -> None:
     ctx = multiprocessing.get_context("spawn")
     service = "CryptoHunter-CI-" + secrets.token_hex(16)
-    witness = [secrets.token_bytes(32)]
+    # Unique, independent MAC key for this spawn group. No value or MAC
+    # crosses the log boundary. A valid packet alone never proves success.
+    witness = [secrets.token_bytes(32), secrets.token_bytes(32)]
     _batch(ctx, service, "empty", witness)
     try:
         _batch(ctx, service, "write", witness)

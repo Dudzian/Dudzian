@@ -35,6 +35,31 @@ def mypy_targets(changed: list[str]) -> tuple[list[str], list[str]]:
     return sorted(canonical), sorted(paired_runtime)
 
 
+def tree_modules(revision: str) -> dict[str, bytes]:
+    entries = subprocess.check_output(["git", "ls-tree", "-rz", revision])
+    files = {}
+    for entry in entries.split(b"\0"):
+        if entry:
+            info, raw = entry.split(b"\t", 1)
+            if raw.endswith((b".py", b".pyi")):
+                files["./" + raw.decode()] = info
+    return files
+
+
+def verify_inventory(
+    base: str, modules: list[str], canonical: list[str], paired: list[str]
+) -> None:
+    before, after = tree_modules(base), tree_modules("HEAD")
+    expected = {path for path, info in after.items() if before.get(path) != info}
+    runtimes = {m for m in expected if m.endswith(".py") and m + "i" in after}
+    targets = (expected - runtimes) | {m + "i" for m in runtimes}
+    for actual, required in ((modules, expected), (canonical, targets), (paired, runtimes)):
+        if len(actual) != len(required) or set(actual) != required:
+            raise ValueError("Incomplete mypy inventory")
+    if not targets or not all(Path(m).is_file() for m in expected | targets):
+        raise ValueError("Missing mypy inputs")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="Full commit SHA for the selected public baseline")
@@ -52,6 +77,7 @@ def main() -> int:
         print(repr(module), flush=True)
     canonical, paired_runtime = mypy_targets(modules)
 
+    verify_inventory(base, modules, canonical, paired_runtime)
     failed = False
     for platform in ("linux", "win32"):
         print(f"Configured mypy scope, platform={platform}", flush=True)

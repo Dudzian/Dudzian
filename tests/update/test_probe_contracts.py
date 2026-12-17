@@ -1,7 +1,7 @@
 """Portable checks of the evidence logic. No access to native credential stores."""
 
 from contextlib import nullcontext
-import hashlib
+import hmac
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -172,6 +172,7 @@ def test_write_and_first_read(monkeypatch, mode, capsys):
             raise RuntimeError()
         return {"different_64": "z" * 64, "short": "a", "missing": None}.get(mode, record[0])
 
+    native._read_credential.return_value = None
     native.set_password.side_effect = write
     modules = {
         "keyring": keyring,
@@ -187,9 +188,11 @@ def test_write_and_first_read(monkeypatch, mode, capsys):
         patch.object(w.logging, "basicConfig"),
         nullcontext() if mode == "ok" else pytest.raises(SystemExit),
     ):
-        w._worker("synthetic", "write", b"", pipe)
+        w._worker("synthetic", "write", b"", pipe, bytes(32))
     if record:
-        pipe.send_bytes.assert_called_once_with(hashlib.sha256(record[0].encode()).digest())
+        pipe.send_bytes.assert_called_once_with(
+            hmac.digest(bytes(32), b"vault-probe-v1\0" + record[0].encode(), "sha256")
+        )
         output = capsys.readouterr()
         assert record[0] not in output.out + output.err
     pipe.close.assert_called_once()
@@ -209,7 +212,7 @@ def test_bounded_ipc_and_reaping(mode):
     first = {"short": b"x", "wrong": b"y" * 32}.get(mode, expected)
     reader.recv_bytes.side_effect = [first, expected if mode == "extra" else EOFError()]
     with nullcontext() if mode == "ok" else pytest.raises(ValueError):
-        w._batch(ctx, "synthetic", "read", [expected])
+        w._batch(ctx, "synthetic", "read", [expected, bytes(32)])
     if proc.exitcode is None:
         proc.terminate.assert_called_once()
     if mode == "stuck":
@@ -232,12 +235,13 @@ def test_cleanup_only_own_record(mode):
         None if mode == "absent" else record,
         record if mode == "retained" else None,
         None,
+        None,
     ]
     if mode == "delete_error":
         native._delete_password.side_effect = OSError
-    expected = w._digest("b" * 64 if mode == "replaced" else record.value)
+    expected = w._witness("b" * 64 if mode == "replaced" else record.value, bytes(32))
     with nullcontext() if mode in ("own", "absent") else pytest.raises((ValueError, OSError)):
-        w._owned_cleanup(native, "synthetic", expected)
+        w._owned_cleanup(native, "synthetic", expected, bytes(32))
     if mode in ("absent", "foreign", "replaced"):
         native._delete_password.assert_not_called()
     else:
@@ -329,7 +333,44 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
         assert report["target_location_count"] == count
         assert report["unresolved_locations"] is (count is None)
 
-    check([valid], 1)
+        assert report["schema_version"] == 3 and report["qualification"] == "UNQUALIFIED"
+        if count is None:
+            assert report["counts"] is None and report["reason"] != "NONE"
+            if report["reason"] != "CHECKOUT":
+                assert report["analysis_revision"] == head
+        return report["counts"]
+
+    assert check([valid], 1)["locations"]["reported_violation"] == 1
+    for kind, group in (
+        ("pass", "non_violation"),
+        ("notApplicable", "non_violation"),
+        ("informational", "non_violation"),
+        ("open", "review"),
+        ("review", "review"),
+    ):
+        case = copy.deepcopy(valid)
+        case["results"][0].update(kind=kind, level="none", locations=[location, location])
+        counts = check([case], 2)
+        assert counts["locations"][group] == 2 and counts["results"][group] == 1
+    for attrs, group in [
+        ({"baselineState": "absent"}, "absent"),
+        ({"suppressions": [{"kind": "external"}]}, "review"),
+        ({"suppressions": [{"kind": "inSource", "status": "accepted"}]}, "review"),
+        ({"suppressions": [{"kind": "external", "status": "rejected"}]}, "reported_violation"),
+    ]:
+        case = copy.deepcopy(valid)
+        case["results"][0].update(attrs)
+        assert check([case], 1)["results"][group] == 1
+    for attrs in [
+        {"kind": "unknown"},
+        {"kind": "pass", "level": "error"},
+        {"baselineState": None},
+        {"suppressions": [{"kind": "unknown"}]},
+        {"suppressions": [{"kind": "external", "status": "other"}]},
+    ]:
+        case = copy.deepcopy(valid)
+        case["results"][0].update(attrs)
+        check([case])
     check([{**valid, "results": []}], 0)
     check([valid, valid], 2)
     check([])

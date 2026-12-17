@@ -24,6 +24,12 @@ def test_type_gate_checks_stub_and_runtime_separately(
         lambda _base: ["./sample.py", "./sample.pyi", "./consumer.py"],
     )
 
+    inventory = {name: b"blob" for name in ("./sample.py", "./sample.pyi", "./consumer.py")}
+    monkeypatch.setattr(
+        check_security_3280_changed_types,
+        "tree_modules",
+        lambda ref: inventory if ref == "HEAD" else {},
+    )
     commands: list[list[str]] = []
 
     def run(command: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
@@ -39,4 +45,14 @@ def test_type_gate_checks_stub_and_runtime_separately(
         assert base_command in commands
         assert [*base_command, "./consumer.py", "./sample.pyi"] in commands
         assert [*base_command, "./sample.py"] in commands
+    assert len(commands) == 6
+
+    for omitted in inventory:
+        monkeypatch.setattr(
+            check_security_3280_changed_types,
+            "changed_python_modules",
+            lambda _base: sorted(set(inventory) - {omitted}),
+        )
+        with pytest.raises(ValueError, match="Incomplete mypy inventory"):
+            check_security_3280_changed_types.main()
     assert len(commands) == 6

@@ -70,27 +70,17 @@ def _terminate_process(proc: subprocess.Popen[str], timeout_s: float = 10.0) -> 
             return
         time.sleep(0.1)
 
-    try:
-        proc.kill()
-    except Exception:
-        pass
+    proc.kill()
+    proc.wait(timeout=5)
 
 
-def _read_available_stdout(proc: subprocess.Popen[str]) -> str:
-    out: list[str] = []
-    if proc.stdout is None:
-        return ""
-    try:
-        while True:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            out.append(line)
-            if proc.poll() is None and len(out) > 5000:
-                break
-    except Exception:
-        return ""
-    return "".join(out)
+def _startup_failure(proc: subprocess.Popen[str], timeout: str) -> AssertionError:
+    code = proc.poll()
+    if code is None:
+        return AssertionError(timeout)
+    return AssertionError(
+        {2: "CLOUD_CONFIG", 3: "CLOUD_START", 4: "CLOUD_SIGNATURE"}.get(code, "CLOUD_CHILD_EXIT")
+    )
 
 
 # --- Tests ---
@@ -104,9 +94,7 @@ def _invoke_cloud_cli(
     """
     Startuje scripts/run_cloud_service.py i czeka aż zapisze ready-file.
 
-    Tryb smoke jest używany na Windows, żeby CI nie blokowało się na środowiskach,
-    które wymagają pełnego GUI/giełdy. Nadal weryfikujemy parsowanie flag, ładowanie
-    configu, walidację podpisanej flagi i emiter gotowości.
+    Smoke i active mają oddzielne kontrakty na obu platformach.
     """
     # flag + podpis
     flag_path = Path("var/runtime/cloud_flag.json")
@@ -167,7 +155,9 @@ def _invoke_cloud_cli(
 
     proc = subprocess.Popen(
         cmd,
-        stdout=subprocess.PIPE,
+        # The readiness file is the IPC channel. A full undrained pipe can
+        # otherwise block bootstrap, especially with a small Windows buffer.
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
         text=True,
         env=env,
@@ -183,76 +173,55 @@ def _invoke_cloud_cli(
             time.sleep(0.25)
 
         if not ready_file.exists():
-            _terminate_process(proc)
-            output = _read_available_stdout(proc)
-            raise AssertionError(
-                f"Serwer cloud nie zasygnalizował gotowości (brak {ready_file}):\n{output}"
-            )
+            raise _startup_failure(proc, "CLOUD_READY_FILE")
 
         data: dict[str, Any] = {}
-        process_exited = False
-        if expect_mode == "active":
-            for _ in range(120):  # 30s
-                if proc.poll() is not None:
-                    process_exited = True
-                    break
-                try:
-                    data = json.loads(ready_file.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    time.sleep(0.25)
-                    continue
-                if data.get("healthStatus") == "ready" and data.get("orchestratorReady") is True:
-                    break
-                time.sleep(0.25)
-            if not (data.get("healthStatus") == "ready" and data.get("orchestratorReady") is True):
-                _terminate_process(proc)
-                output = _read_available_stdout(proc)
-                exit_code = proc.poll()
-                status_hint = "process exited before readiness, " if process_exited else ""
-                last_health_status = data.get("healthStatus")
-                last_orchestrator_ready = data.get("orchestratorReady")
-                raise AssertionError(
-                    "Serwer cloud nie osiągnął finalnej gotowości "
-                    f"({status_hint}healthStatus=ready, orchestratorReady=True, "
-                    f"exit_code={exit_code}, last_healthStatus={last_health_status}, "
-                    f"last_orchestratorReady={last_orchestrator_ready}):\n{output}"
-                )
-        if not data:
+        for _ in range(120):
+            if expect_mode == "active" and proc.poll() is not None:
+                raise _startup_failure(proc, "CLOUD_READY_TIMEOUT")
             try:
                 data = json.loads(ready_file.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                _terminate_process(proc)
-                output = _read_available_stdout(proc)
-                exit_code = proc.poll()
-                raw = ""
-                try:
-                    raw_bytes = ready_file.read_bytes()
-                    raw = raw_bytes.decode("utf-8", errors="replace")
-                except OSError:
-                    pass
-                raise AssertionError(
-                    "Serwer cloud zwrócił niepoprawny JSON w ready.json "
-                    f"(exit_code={exit_code}).\n"
-                    f"raw ready.json content:\n{raw}\n"
-                    f"{output}"
-                )
-        assert isinstance(data, dict)
-        assert data.get("event") == "ready"
-        runtime_cfg = data.get("runtime", {})
-        assert runtime_cfg.get("mode") == expect_mode
-        assert runtime_cfg.get("config") == str(Path("config/runtime.yaml").resolve())
-        assert runtime_cfg.get("entrypoint") == "trading_gui"
-        meta = data.get("meta", {})
-        assert isinstance(meta.get("pid"), int)
-        assert isinstance(meta.get("timestamp"), int)
-        assert meta.get("platform")
-        assert meta.get("python_version")
-        assert meta.get("package_version")
+            except (OSError, ValueError):
+                raise AssertionError("CLOUD_IPC") from None
+            if not isinstance(data, dict):
+                raise AssertionError("CLOUD_IPC")
+            if expect_mode != "active" or (
+                data.get("healthStatus") == "ready" and data.get("orchestratorReady") is True
+            ):
+                break
+            time.sleep(0.25)
+        else:
+            raise _startup_failure(proc, "CLOUD_READY_TIMEOUT")
 
+        runtime_cfg = data.get("runtime")
+        meta = data.get("meta")
+        if data.get("event") != "ready":
+            raise AssertionError("CLOUD_EVENT")
+        if not isinstance(runtime_cfg, dict) or runtime_cfg.get("mode") != expect_mode:
+            raise AssertionError("CLOUD_MODE")
+        if runtime_cfg.get("config") != str(Path("config/runtime.yaml").resolve()):
+            raise AssertionError("CLOUD_PATH")
+        if runtime_cfg.get("entrypoint") != "trading_gui":
+            raise AssertionError("CLOUD_ENTRYPOINT")
+        if (
+            not isinstance(meta, dict)
+            or meta.get("pid") != proc.pid
+            or type(meta.get("timestamp")) is not int
+            or not all(meta.get(k) for k in ("platform", "python_version", "package_version"))
+        ):
+            raise AssertionError("CLOUD_META")
+        if ci_smoke:
+            if proc.wait(timeout=10) != 0:
+                raise _startup_failure(proc, "CLOUD_SMOKE")
+        elif proc.poll() is not None:
+            raise _startup_failure(proc, "CLOUD_READY_TIMEOUT")
         return data
 
     finally:
-        _terminate_process(proc)
+        try:
+            _terminate_process(proc)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AssertionError("CLOUD_CLEANUP") from None
 
 
 @pytest.mark.integration

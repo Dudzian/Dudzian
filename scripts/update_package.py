@@ -25,7 +25,7 @@ from core.update.archive_boundary import (
     differential_base_reference,
     portable_path,
 )
-from core.update.publication import require_disjoint, staged_member
+from core.update.publication import require_disjoint, stage_directories, staged_member
 from core.update.trusted_key import read_trusted_hmac_key
 from scripts._offline_update_cli import OfflineUpdateParser
 
@@ -64,8 +64,40 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
             ):
                 raise ValueError("Nieprawidłowy rozmiar manifestu integralności")
         inventory = name, content
-    output_dir.mkdir(parents=True, exist_ok=True)
+    sources = [
+        Path(path).expanduser()
+        for path in (args.payload, args.diff, args.integrity_manifest)
+        if path
+    ]
+    names = [portable_path(path.name).name.casefold() for path in sources]
+    if len(set(names)) != len(names) or set(names) & {"manifest.json", "manifest.sig"}:
+        raise ValueError("Niejednoznaczne nazwy plików pakietu")
+    # The publication lock covers staging, rollback and cleanup. Never replace
+    # a directory containing unrelated files or a different package layout.
+    with stage_directories(
+        [output_dir], protected=sources, prefix=".offline-release-"
+    ) as publication:
+        (change,) = publication.directories
+        if change.target.exists():
+            allowed = {path.name for path in sources} | {"manifest.json"}
+            if any(
+                path.name not in allowed or path.is_symlink() or not path.is_file()
+                for path in change.target.iterdir()
+            ):
+                raise ValueError("Nieznana zawartość katalogu pakietu")
+        change.prepared.mkdir(mode=0o700)
+        _prepare_package(args, change.prepared, key, inventory)
+        publication.publish()
+    print(json.dumps({"status": "ok", "manifest": str(output_dir / "manifest.json")}))
+    return 0
 
+
+def _prepare_package(
+    args: argparse.Namespace,
+    output_dir: Path,
+    key: bytes | None,
+    inventory: tuple[str, bytes] | None,
+) -> None:
     manifest: dict[str, Any] = {
         "id": args.package_id,
         "version": args.version,
@@ -80,6 +112,8 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
         raise FileNotFoundError(payload_source)
     payload_target = output_dir / payload_source.name
     shutil.copy2(payload_source, payload_target)
+    if hash_file(payload_target, "sha256") != hash_file(payload_source, "sha256"):
+        raise OSError("Niepełny artefakt")
     manifest["artifacts"].append(
         {
             "path": payload_target.name,
@@ -96,6 +130,8 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
             raise FileNotFoundError(diff_source)
         diff_target = output_dir / diff_source.name
         shutil.copy2(diff_source, diff_target)
+        if hash_file(diff_target, "sha256") != hash_file(diff_source, "sha256"):
+            raise OSError("Niepełny artefakt")
         entry: dict[str, Any] = {
             "path": diff_target.name,
             "sha384": hash_file(diff_target, "sha384"),
@@ -115,6 +151,8 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
             if snapshot.write_bytes(content) != len(content):
                 raise OSError("Niepełny zapis manifestu integralności")
             snapshot.replace(target)
+        if target.read_bytes() != content:
+            raise OSError("Niespójny manifest integralności")
         manifest["integrity_manifest"] = {
             "path": name,
             "sha256": hashlib.sha256(content).hexdigest(),
@@ -127,9 +165,11 @@ def build_package(args: argparse.Namespace, *, signing_key: bytes | None = None)
         manifest["signature"] = build_hmac_signature(manifest, key=key, key_id=args.key_id)
 
     manifest_path = output_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"status": "ok", "manifest": str(manifest_path)}))
-    return 0
+    encoded = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(encoded) > MAX_METADATA_READ or manifest_path.write_bytes(encoded) != len(encoded):
+        raise OSError("Niepełny lub nadmierny manifest")
+    if manifest_path.read_bytes() != encoded:
+        raise OSError("Niespójny manifest")
 
 
 def verify_package(args: argparse.Namespace) -> int:
