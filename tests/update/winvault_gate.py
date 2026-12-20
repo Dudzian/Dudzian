@@ -111,7 +111,10 @@ def download(url: str) -> bytes:
 def install(job: str, lock: bytes, root: Path) -> None:
     # Only import payloads from this closed wheel set. No resolver, builds,
     # entry-point generation, .pth execution, user site or existing target.
-    selected = pins(job, lock)
+    unpack(pins(job, lock), root)
+
+
+def unpack(selected: dict[str, tuple[str, str]], root: Path) -> None:
     root.mkdir()
     for name, (url, digest) in selected.items():
         data = download(url)
@@ -200,37 +203,93 @@ def deny_network(event: str, args: tuple[object, ...]) -> None:
         raise PermissionError("No network during native validation")
 
 
+class CHAReports:
+    def __init__(self) -> None:
+        self.nodes: list[str] = []
+        self.results: list[tuple[str, str, str]] = []
+
+    def pytest_collection_finish(self, session) -> None:
+        self.nodes = [item.nodeid for item in session.items]
+        if session.testsfailed:
+            return  # Preserve pytest import diagnostics. Nonzero status still denies success.
+        require(self.nodes == [CHA])
+
+    def pytest_runtest_logreport(self, report) -> None:
+        self.results.append((report.nodeid, report.when, report.outcome))
+
+    def validate(self, status: int) -> None:
+        require(status == 0 and self.nodes == [CHA])
+        require(self.results == [(CHA, p, "passed") for p in ("setup", "call", "teardown")])
+
+
+def cha_paths() -> None:
+    lib = Path.cwd().parent / "lib"
+    sys.path.extend([str(lib), str(Path.cwd()), str(lib / "win32"), str(lib / "win32/lib")])
+
+
+def cha_origins() -> dict[str, str]:
+    require(sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+    source = Path.cwd().resolve()
+    lib = source.parent / "lib"
+    runtime_root = Path(sys.base_prefix).resolve()
+    stdlib = Path(os.__file__).resolve().parent
+    runtime_paths = {runtime_root / "python311.zip", stdlib.parent / "python311.zip"}
+    if sys.platform == "win32":
+        runtime_paths.add(runtime_root)
+
+    def check(path: str) -> Path:
+        resolved = Path(path).resolve()
+        require(
+            resolved.is_relative_to(source)
+            or resolved.is_relative_to(lib)
+            or resolved in runtime_paths
+            or (
+                (resolved.is_relative_to(stdlib) or resolved.is_relative_to(runtime_root / "DLLs"))
+                and "site-packages" not in resolved.parts
+                and "dist-packages" not in resolved.parts
+            )
+        )
+        return resolved
+
+    for entry in sys.path:
+        check(entry)
+    inventory = {}
+    for name, module in sys.modules.copy().items():
+        for entry in getattr(module, "__path__", ()):
+            check(entry)
+        filename = getattr(module, "__file__", None)
+        if filename:
+            origin = check(filename)
+            if name.split(".")[0] in ("tests", "bot_core", "deployment"):
+                require(origin.is_relative_to(source))
+            if origin.is_relative_to(source.parent):
+                inventory[name] = origin.relative_to(source.parent).as_posix()
+    return inventory
+
+
 def cha() -> None:
     import pytest
 
-    class Reports:
-        def __init__(self) -> None:
-            self.results: list[tuple[str, str, str]] = []
-
-        def pytest_runtest_logreport(self, report) -> None:
-            self.results.append((report.nodeid, report.when, report.outcome))
-
-    reports = Reports()
+    reports = CHAReports()
     status = pytest.main(
         ["--noconftest", "-p", "no:terminal", "-p", "no:cacheprovider", CHA], plugins=[reports]
     )
-    require(
-        status == 0
-        and reports.results == [(CHA, p, "passed") for p in ("setup", "call", "teardown")]
-    )
+    reports.validate(status)
+    cha_origins()
     print("CHA_NATIVE_PASSED")
 
 
 def child_main(job: str) -> None:
     authorize(job)
-    lib = Path.cwd().parent / "lib"
-    sys.path.extend([str(lib), str(Path.cwd())])
     if job == "winvault":
+        lib = Path.cwd().parent / "lib"
+        sys.path.extend([str(lib), str(Path.cwd())])
         from tests.update.winvault_probe import _vault
 
         _vault()
     else:
-        sys.path.extend([str(lib / "win32"), str(lib / "win32/lib")])
+        cha_paths()
+        cha_origins()
         cha()
 
 

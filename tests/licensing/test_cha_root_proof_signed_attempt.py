@@ -59,12 +59,37 @@ class InjectedCrash(RuntimeError):
     pass
 
 
+def _session_vault():
+    from tests.update.winvault_gate import authorize, cha_origins
+
+    authorize("winvault-cha")
+    import keyring
+    from keyring.backends.Windows import WinVaultKeyring
+
+    cha_origins()
+    backend = WinVaultKeyring()
+    backend.persist = "session"
+    keyring.set_keyring(backend)
+    return backend
+
+
+def _check_vault_empty(backend, service, slots):
+    from tests.update.winvault_gate import authorize
+
+    authorize("winvault-cha")
+    for target in [service, *(slot + "@" + service for slot in slots)]:
+        if backend._read_credential(target) is not None:
+            raise RuntimeError("CHA namespace not empty")
+
+
 def _process_checkpoint_flow(
     path, auth, seeds, identities, ready, start, results, native_paths=None
 ):
     """Spawned processes use real SQLite, Ed25519 and native OS locking."""
     from bot_core.local_signing_custody import _custody_lock
 
+    if native_paths is not None:
+        _session_vault()
     calls = [0, 0]
     lock_acquired = False
     try:
@@ -427,9 +452,7 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
     Genuine PostgreSQL public/private binding runs in the separate Linux suite.
     Spawned signers receive only public identities, never private seeds.
     """
-    from tests.update.winvault_gate import authorize
-
-    authorize("winvault-cha")
+    backend = _session_vault()
     import keyring
     from bot_core.security.keyring_storage import KeyringSecretStorage
 
@@ -455,6 +478,8 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
             admin = custody.OfflineIssuanceCustodyAdministrator(
                 directory, role=role, trust_domain=auth.trust_domain, principal=principal
             )
+            service = custody._scope(role, auth.trust_domain, principal)
+            _check_vault_empty(backend, service, [KeyringSecretStorage.MASTER_KEY_SLOT])
             admins.append(admin)
             draft = admin.stage(key_id=key_id, key_version=1)
             public = bytes.fromhex(draft.public_key_hex)
@@ -463,7 +488,7 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
             identities.append(
                 admin.activate(SimpleNamespace(public_key=lambda key, public=public: public))
             )
-        backend = keyring.get_keyring()
+        assert keyring.get_keyring() is backend
         assert type(backend).__module__ == "keyring.backends.Windows"
         assert type(backend).__name__ == "WinVaultKeyring"
         assert identities[0].public_key_hex != identities[1].public_key_hex
@@ -533,11 +558,16 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
                 process.join(10)
         ready.close()
         results.close()
+        if any(process.pid is not None and process.exitcode is None for process in processes):
+            raise RuntimeError("CHA worker not reaped")
         # Exact test-owned native namespaces only; never touch installed credentials.
         for admin, directory in zip(admins, paths, strict=False):
             role = admin._role
+            service = custody._scope(role, auth.trust_domain, admin._principal)
+            slots = [KeyringSecretStorage.MASTER_KEY_SLOT]
             if (directory / "custody.json").exists():
                 value = custody._read(directory, role, auth.trust_domain, admin._principal)
+                slots.append(value["secret_reference"])
                 custody._storage(
                     directory, role, auth.trust_domain, admin._principal
                 ).delete_secret(value["secret_reference"])
@@ -548,6 +578,7 @@ def test_windows_credential_manager_custody_lifecycle_and_spawned_finalization(
                 )
             except keyring.errors.PasswordDeleteError:
                 pass
+            _check_vault_empty(backend, service, slots)
 
 
 def signer_identity(role, auth, private):

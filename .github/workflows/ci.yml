@@ -1323,10 +1323,9 @@ jobs:
               ;;
             cha-signed-attempt)
               licensing_tests=(tests/licensing/test_cha_root_proof_signed*.py tests/security/test_native_custody_locking.py)
-              # This exact Windows node runs alone in winvault-cha.
-              if [[ "$GITHUB_REF" == refs/pull/3306/merge || "$GITHUB_REF" == refs/heads/security-3280-final-integration || "${GITHUB_HEAD_REF:-}" == security-3280-final-integration ]]; then
-                licensing_tests+=(--deselect=tests/licensing/test_cha_root_proof_signed_attempt.py::test_windows_credential_manager_custody_lifecycle_and_spawned_finalization)
-              fi
+              # Never enter the native contract from an ordinary Windows shard.
+              # Only winvault-cha may run it, on the explicitly authorized events.
+              licensing_tests+=(--deselect=tests/licensing/test_cha_root_proof_signed_attempt.py::test_windows_credential_manager_custody_lifecycle_and_spawned_finalization)
               ;;
             *)
               echo "Unknown licensing security/durability shard: ${{ matrix.shard }}" >&2
@@ -3047,12 +3046,15 @@ jobs:
           R8=beb67c1819690e7aa8368c824ada493621f302fd
           test "$(git show -s --format=%P "$R8")" = "$R7"
           test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
-          test "$(git show -s --format=%P HEAD)" = "$R8"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$SOURCE")"
+          R9=ab1d5449e1d24df6f9862c9a8d522958395215b6
+          test "$(git show -s --format=%P "$R9")" = "$R8"
+          test "$(git rev-parse "$R9^{tree}")" = 54dd814952749eb806c6065112c9420a314610f7
+          test "$(git show -s --format=%P HEAD)" = "$R9"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
-          # Pin both payload subtrees independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 5fe2b3b19eb7071761dab12c92a9616004c3e9bdb3fe8002dde96662406bf240
+          # Pin source trees (including the deployment allowlist inputs) independently of the event SHA.
+          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = 9decce2ebcec4aabefdc072b11557d192a5fb407dbbd472172fbea5cced23c3a
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
       - name: Run isolated synthetic native contract
         id: native
@@ -3072,7 +3074,14 @@ jobs:
           test -x "$tool"
           stage="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/vault.XXXXXXXX")"
           mkdir "$stage/source"
-          git -c core.autocrlf=false archive "$E2_VERIFIED" -- bot_core tests | tar -xf - -C "$stage/source"
+          # Begin CHA payload
+          git show "$E2_VERIFIED:tests/update/cha.sources" > "$stage/paths"
+          mapfile -t sources < "$stage/paths"
+          git ls-tree -rz "$E2_VERIFIED" -- bot_core tests "${sources[@]}" > "$stage/tree"
+          git -c core.autocrlf=false archive "$E2_VERIFIED" -- bot_core tests "${sources[@]}" | tar -xf - -C "$stage/source"
+          # Verify before executing any extracted module, including the gate.
+          git show "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage"
+          # End CHA payload
           cd "$stage"
           "$tool" -I -S -B source/tests/update/winvault_gate.py
       - name: Reject incomplete WinVault execution

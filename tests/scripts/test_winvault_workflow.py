@@ -212,3 +212,67 @@ def test_implicit_license_sync_and_explicit_promotion_cannot_touch_windows(monke
             operation("synthetic")
     for call in original:
         call.assert_not_called()
+
+
+def test_cha_collection_and_execution_are_distinct():
+    reports = gate.CHAReports()
+    item = Mock(nodeid=gate.CHA)
+    for nodes in ([], [item, item], [Mock(nodeid="other")]):
+        with pytest.raises(RuntimeError):
+            reports.pytest_collection_finish(Mock(items=nodes, testsfailed=0))
+    reports.pytest_collection_finish(Mock(items=[item], testsfailed=0))
+    phases = [(gate.CHA, p, "passed") for p in ("setup", "call", "teardown")]
+    for partial in ([], phases[1:], phases[:2], phases * 2, phases[::-1]):
+        reports.results = partial
+        with pytest.raises(RuntimeError):
+            reports.validate(0)
+    reports.results = phases
+    with pytest.raises(RuntimeError):
+        reports.validate(1)
+    reports.validate(0)
+
+
+def test_native_cha_ordinary_entry_and_spawn_denied(monkeypatch):
+    from tests.licensing import test_cha_root_proof_signed_attempt as target
+
+    monkeypatch.setenv("GITHUB_JOB", "regression")
+    with pytest.raises(RuntimeError, match="WinVault gate denied"):
+        target._session_vault()
+    ready = Mock()
+    with pytest.raises(RuntimeError, match="WinVault gate denied"):
+        target._process_checkpoint_flow("", None, None, (), ready, None, None, ("a", "b"))
+    ready.put.assert_not_called()
+
+
+def test_cha_cleanup_must_prove_absence():
+    from tests.licensing import test_cha_root_proof_signed_attempt as target
+
+    backend = Mock()
+    with patch.object(gate, "authorize") as authorize:
+        for index in range(3):
+            values = [None] * 3
+            values[index] = object()
+            backend._read_credential.side_effect = values
+            with pytest.raises(RuntimeError, match="namespace not empty"):
+                target._check_vault_empty(backend, "test", ["master", "key"])
+        backend._read_credential.side_effect = [None] * 3
+        target._check_vault_empty(backend, "test", ["master", "key"])
+        authorize.assert_called_with("winvault-cha")
+
+
+def test_cha_only_in_dedicated_job_even_on_unrelated_branches():
+    assert gate.CHA == (
+        "tests/licensing/test_cha_root_proof_signed_attempt.py"
+        "::test_windows_credential_manager_custody_lifecycle_and_spawned_finalization"
+    )
+    jobs = workflow("ci")
+    (shard,) = [
+        s["run"].split("cha-signed-attempt)")[1].split(";;")[0]
+        for s in jobs["licensing-security-durability"]["steps"]
+        if "cha-signed-attempt)" in s.get("run", "")
+    ]
+    assert "--deselect=" + gate.CHA in shard
+    assert "if " not in shard and "GITHUB_" not in shard
+    revision, native = steps("winvault-cha")[2:4]
+    assert "bot_core tests deployment .gitattributes" in revision["run"]
+    assert native["run"].index("verify_cha_payload.py") < native["run"].index("winvault_gate.py")
