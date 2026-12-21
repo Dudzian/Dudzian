@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -57,6 +58,8 @@ def check(stage: Path, cache: Path | None) -> None:
         check=True,
         timeout=90,
     )
+    # The real workflow already authenticated this inventory. Keep it fixed for mutations.
+    inventory_digest = hashlib.sha256((stage / "tree").read_bytes()).hexdigest()
     print("GIT_PAYLOAD", sha, len((stage / "tree").read_bytes().split(b"\0")) - 1)
     lock = (source / "tests/update/winvault.lock").read_bytes()
     if cache:
@@ -102,7 +105,7 @@ def check(stage: Path, cache: Path | None) -> None:
         data = path.read_bytes()
         path.unlink()
         try:
-            verify(stage)
+            verify(stage, "winvault-cha", inventory_digest)
         except ValueError as exc:
             gate.require(str(exc) == "missing path")
         else:
@@ -126,7 +129,7 @@ def check(stage: Path, cache: Path | None) -> None:
         original = path.read_bytes() if path.exists() else None
         path.write_bytes(b"# changed\n")
         try:
-            verify(stage)
+            verify(stage, "winvault-cha", inventory_digest)
         except ValueError as exc:
             gate.require(str(exc) == reason)
             print("REJECT", reason)
@@ -136,7 +139,7 @@ def check(stage: Path, cache: Path | None) -> None:
             path.unlink()
         else:
             path.write_bytes(original)
-    verify(stage)
+    verify(stage, "winvault-cha", inventory_digest)
 
 
 if __name__ == "__main__":

@@ -276,3 +276,67 @@ def test_cha_only_in_dedicated_job_even_on_unrelated_branches():
     revision, native = steps("winvault-cha")[2:4]
     assert "bot_core tests deployment .gitattributes" in revision["run"]
     assert native["run"].index("verify_cha_payload.py") < native["run"].index("winvault_gate.py")
+
+
+@pytest.mark.parametrize("job", gate.JOBS)
+def test_git_verifier_precedes_payload_execution(job):
+    script = steps(job)[3]["run"]
+    assert script.startswith("set -euo pipefail\n")
+    verifier = (
+        'git show "$E2_VERIFIED:tests/update/verify_cha_payload.py" | '
+        '"$tool" -I -S -B - "$stage" ' + job + " "
+    )
+    before, after = script.split(verifier)
+    assert 'git ls-tree -rz "$E2_VERIFIED"' in before
+    assert before.index('> "$stage/tree"') < before.index('tar -xf - -C "$stage/source"')
+    assert '"$tool" -I' not in before
+    assert re.fullmatch("[a-f0-9]{64}", after.splitlines()[0])
+    assert after.replace("# End CHA payload\n", "").splitlines()[1:] == [
+        'cd "$stage"',
+        '"$tool" -I -S -B source/tests/update/winvault_gate.py',
+    ]
+
+
+def test_win_vault_exact_inventory(tmp_path):
+    import hashlib
+
+    from tests.update.verify_cha_payload import WINVAULT, verify
+
+    source = tmp_path / "source"
+    inventory = tmp_path / "tree"
+    records = []
+    for name in sorted(WINVAULT):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        oid = hashlib.sha1(b"blob 0\0").hexdigest()
+        records.append(f"100644 blob {oid}\t{name}\0".encode())
+    assert len(records) == 6
+    tree = b"".join(records)
+    inventory.write_bytes(tree)
+    digest = hashlib.sha256(tree).hexdigest()
+    verify(tmp_path, "winvault", digest)
+    for invalid in (
+        tree[:-1],
+        tree + records[0],
+        tree.replace(b"100644", b"120000"),
+        tree.replace(b"tests/", b"../"),
+        b"".join(records[:-1]),
+    ):
+        inventory.write_bytes(invalid)
+        with pytest.raises(ValueError):
+            verify(tmp_path, "winvault", hashlib.sha256(invalid).hexdigest())
+    inventory.write_bytes(tree)
+    with pytest.raises(ValueError, match="Git inventory mismatch"):
+        verify(tmp_path, "winvault", "0" * 64)
+    gate_file = source / "tests/update/winvault_gate.py"
+    gate_file.write_bytes(b"# changed")
+    with pytest.raises(ValueError, match="Git blob mismatch"):
+        verify(tmp_path, "winvault", digest)
+    gate_file.unlink()
+    with pytest.raises(ValueError, match="missing path"):
+        verify(tmp_path, "winvault", digest)
+    gate_file.touch()
+    (source / "unused").mkdir()
+    with pytest.raises(ValueError, match="unexpected directory"):
+        verify(tmp_path, "winvault", digest)
