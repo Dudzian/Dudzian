@@ -122,7 +122,7 @@ def check(stage: Path, cache: Path | None) -> None:
         print("REJECT missing", name, "integrity and collection")
         path.write_bytes(data)
     for name, reason in [
-        ("deployment/canonical_json.py", "Git blob mismatch"),
+        ("deployment/canonical_json.py", "Git blob mismatch disk 'deployment/canonical_json.py'"),
         ("unexpected.py", "unexpected path"),
     ]:
         path = source / name

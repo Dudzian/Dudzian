@@ -301,6 +301,8 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
     env = dict(
         os.environ,
         GITHUB_EVENT_NAME="push",
+        GITHUB_SERVER_URL="https://github.com",
+        GITHUB_REPOSITORY="Dudzian/Dudzian",
         GITHUB_EVENT_PATH=str(event),
         ANALYSIS_REVISION=head,
         SOURCE_HEAD=head,
@@ -317,8 +319,10 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
         "tool": {"driver": {"name": "CodeQL", "rules": [{"id": rule}, {"id": "other"}]}},
         "automationDetails": {"id": "/language:python/"},
         "invocations": [{"executionSuccessful": True}],
-        "versionControlProvenance": [{"revisionId": head}],
-        "results": [{"ruleIndex": 0, "locations": [location]}],
+        "versionControlProvenance": [
+            {"revisionId": head, "repositoryUri": "https://github.com/Dudzian/Dudzian"}
+        ],
+        "results": [{"ruleIndex": 0, "message": {"text": "fixture"}, "locations": [location]}],
     }
 
     def check(runs, count=None):
@@ -389,7 +393,11 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
     other["tool"]["extensions"] = [{"name": "Q", "rules": [{"id": rule}]}]
     check([other])
     other["results"] = [
-        {"rule": {"toolComponent": {"name": "Q"}, "index": 0}, "locations": [location]}
+        {
+            "rule": {"toolComponent": {"name": "Q"}, "index": 0},
+            "message": {"text": "fixture"},
+            "locations": [location],
+        }
     ]
     check([other], 1)
     other["tool"]["extensions"][0]["rules"].append({"id": rule})
@@ -399,8 +407,15 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
     ):
         _check_sarif_invocation(check, copy.deepcopy(valid), enabled, external, artifact)
     _check_sarif_extension(check, copy.deepcopy(valid))
+    check([{**valid, "versionControlProvenance": [{"revisionId": head}], "results": []}])
+    for message in (None, {}, {"text": " "}):
+        check(
+            [{**valid, "results": [{"ruleIndex": 1, "locations": [location], "message": message}]}]
+        )
     env["ANALYSIS_REVISION"] = "b" * 40
     check([valid])
+    report = json.loads((tmp_path / "codeql-alert-54-summary.json").read_text())
+    assert report["checkout_stage"] == "ANALYSIS_REVISION"
 
 
 def _check_sarif_invocation(check, run, enabled, external, artifact):

@@ -153,13 +153,20 @@ def _qualify_volume(handle, files, serial: int) -> None:
 def _qualify(handle, path: Path, native, trusted, *, directory: bool, custody: bool):
     files, security, _ = native
     info = files.GetFileInformationByHandle(handle)
-    if (
-        info[0] & _REPARSE_POINT
-        or bool(info[0] & _DIRECTORY) != directory
-        or files.GetFileType(handle) != 1  # FILE_TYPE_DISK
-        or (not directory and info[7] != 1)
-        or _normalized(files.GetFinalPathNameByHandle(handle, 0)) != _normalized(str(path))
-    ):
+    # Keep the first rejection available to the bounded diagnostic. Never retry
+    # by path or accept an alias, even when another identity observation agrees.
+    rejection = None
+    if info[0] & _REPARSE_POINT:
+        rejection = "REPARSE"
+    elif bool(info[0] & _DIRECTORY) != directory:
+        rejection = "KIND"
+    elif files.GetFileType(handle) != 1:  # FILE_TYPE_DISK
+        rejection = "DEVICE"
+    elif not directory and info[7] != 1:
+        rejection = "LINKS"
+    elif _normalized(files.GetFinalPathNameByHandle(handle, 0)) != _normalized(str(path)):
+        rejection = "FINAL_PATH"
+    if rejection is not None:
         raise LocalSigningCustodyError("custody opened object is redirected or unsafe")
     _qualify_volume(handle, files, info[4])
     _qualify_acl(handle, security, trusted, custody=custody)

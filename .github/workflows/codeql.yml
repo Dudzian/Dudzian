@@ -73,20 +73,42 @@ jobs:
 
 
           def checkout():
+              global checkout_stage
+              checkout_stage = "SOURCE_HEAD"
               source = os.environ["SOURCE_HEAD"]
-              actual = git("rev-parse", "HEAD")
-              require(actual == os.environ["ANALYSIS_REVISION"] and re.fullmatch("[0-9a-f]{40}", source))
-              tree = git("rev-parse", "HEAD^{tree}")
+              require(re.fullmatch("[0-9a-f]{40}", source))
+              checkout_stage = "HEAD"
+              actual = git("rev-parse", "--verify", "HEAD")
+              require(re.fullmatch("[0-9a-f]{40}", actual))
+              checkout_stage = "ANALYSIS_REVISION"
+              require(actual == os.environ["ANALYSIS_REVISION"])
+              checkout_stage = "TREE"
+              tree = git("rev-parse", "--verify", "HEAD^{tree}")
+              require(re.fullmatch("[0-9a-f]{40}", tree))
+              checkout_stage = "TRACKED_STATUS"
               require(not git("status", "--porcelain", "--untracked-files=no"))
-              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes(), object_pairs_hook=unique)
+              checkout_stage = "EVENT_READ"
+              raw = Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()
+              checkout_stage = "EVENT_JSON"
+              event = json.loads(raw, object_pairs_hook=unique)
+              checkout_stage = "EVENT_KIND"
               if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+                  checkout_stage = "PR_HEAD"
                   pr = event["pull_request"]
-                  require(pr["head"]["sha"] == source and pr["merge_commit_sha"] == actual)
+                  require(pr["head"]["sha"] == source)
+                  checkout_stage = "PR_MERGE_SHA"
+                  require(pr["merge_commit_sha"] == actual)
+                  checkout_stage = "MERGE_REF"
+                  require(type(event["number"]) is int and event["number"] > 0)
                   require(os.environ["GITHUB_REF"] == f"refs/pull/{event['number']}/merge")
+                  checkout_stage = "PARENTS"
                   require(git("show", "-s", "--format=%P", "HEAD").split() == [pr["base"]["sha"], source])
-                  require(git("rev-parse", "HEAD^2^{tree}") == tree)
+                  checkout_stage = "SOURCE_TREE"
+                  require(git("rev-parse", "--verify", "HEAD^2^{tree}") == tree)
               else:
+                  checkout_stage = "DIRECT_HEAD"
                   require(source == actual and "pull_request" not in event)
+              checkout_stage = "VERIFIED"
               return source, actual, tree
 
 
@@ -296,6 +318,9 @@ jobs:
                       artifact = site["physicalLocation"]["artifactLocation"]
                       path = artifact_path(run, artifact)
                       hits += int(matched and path.as_posix() == TARGET)
+                  reason = "MESSAGE"
+                  message = result["message"]
+                  require(isinstance(message, dict) and isinstance(message.get("text"), str) and message["text"].strip())
                   if hits:
                       count += hits
                       totals["locations"][group] += hits
@@ -308,9 +333,8 @@ jobs:
               # A descriptor in another run and CI environment variables alone are insufficient.
               provenance, = run["versionControlProvenance"]
               require(provenance["revisionId"] == revision)
-              if "repositoryUri" in provenance:
-                  repository = provenance["repositoryUri"].rstrip("/").removesuffix(".git")
-                  require(repository == os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"])
+              repository = provenance["repositoryUri"].rstrip("/").removesuffix(".git")
+              require(repository == os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"])
               analysis_id = run["automationDetails"]["id"]
               require(analysis_id == "/language:python" or analysis_id.startswith("/language:python/"))
               return count
@@ -322,7 +346,7 @@ jobs:
               identity.update(source_head=source, analysis_revision=actual, tree=tree)
               reason = "SARIF_FILES"
               directory = Path(os.environ["SARIF_DIRECTORY"])
-              require(directory.is_absolute())
+              require(directory.is_absolute() and directory.is_dir() and not directory.is_symlink())
               files = sorted(directory.glob("*.sarif"))
               require(files)
               groups = ("reported_violation", "non_violation", "review", "absent")
@@ -346,6 +370,7 @@ jobs:
 
 
           identity = {}
+          checkout_stage = "START"
           reason = "CHECKOUT"
           try:
               result = summary()
@@ -353,7 +378,7 @@ jobs:
               result = dict(status="INCONCLUSIVE", reason=reason, **identity, counts=None, rule_present=None, unresolved_locations=True,
                             target_location_count=None)
           destination = Path(os.environ["RUNNER_TEMP"]) / "codeql-alert-54-summary.json"
-          destination.write_text(json.dumps(dict(schema_version=3, qualification="UNQUALIFIED", rule_id=QUERY, target=TARGET, **result)) + "\n")
+          destination.write_text(json.dumps(dict(schema_version=3, checkout_stage=checkout_stage, qualification="UNQUALIFIED", rule_id=QUERY, target=TARGET, **result)) + "\n")
           print(result["status"])
           PY
       - name: Udostępnij ograniczone potwierdzenie analizy alertu 54

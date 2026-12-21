@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from unittest.mock import Mock, patch
 
@@ -58,9 +59,22 @@ def test_native_node_moved_once():
 @pytest.mark.parametrize("job", gate.JOBS)
 def test_actual_first_and_last_steps(job, tmp_path):
     output = tmp_path / "output"
+    # A relative output avoids passing a Windows drive path to a POSIX shell.
+    # Select Git Bash explicitly on Windows (System32/bash may be WSL).
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git = shutil.which("git.exe")
+        assert git
+        bash = str(Path(git).resolve().parents[1] / "bin/bash.exe")
+    assert bash and Path(bash).is_file()
     env = dict(
-        os.environ,
-        GITHUB_OUTPUT=str(output),
+        {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() in {"SYSTEMROOT", "PATH", "TEMP", "TMP", "WINDIR"}
+        },
+        LC_ALL="C",
+        GITHUB_OUTPUT=output.name,
         GITHUB_RUN_ATTEMPT="1",
         HOSTING="github-hosted",
         SYSTEM="Windows",
@@ -79,7 +93,11 @@ def test_actual_first_and_last_steps(job, tmp_path):
 
     def shell(step, **changes):
         return subprocess.run(
-            ["bash", "-ec", step["run"]], env={**env, **changes}, capture_output=True, timeout=15
+            [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path,
+            env={**env, **changes},
+            capture_output=True,
+            timeout=15,
         ).returncode
 
     assert shell(first) == 0
@@ -93,6 +111,10 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ("ARCH", "ARM64"),
         ("JOB", "regression"),
         ("PR_HEAD", ""),
+        ("PR_HEAD", SHA[:-1]),
+        ("PR_HEAD", SHA + "a"),
+        ("PR_HEAD", SHA.upper()),
+        ("PR_HEAD", SHA[:-1] + "\n"),
         ("PR_REPO", "fork/repo"),
         ("PR_BASE", SHA),
         ("DRAFT", "false"),
@@ -100,6 +122,28 @@ def test_actual_first_and_last_steps(job, tmp_path):
     ):
         assert shell(first, **{key: value}) != 0
         assert not output.exists()
+    push = dict(
+        EVENT="push",
+        GITHUB_REF="refs/heads/security-3280-final-integration",
+        BEFORE="6bf137435b372d23acce1d000e6898de4a3df9c9",
+        GITHUB_SHA=SHA,
+        PR_HEAD="",
+    )
+    if job == "winvault-cha":
+        assert shell(first, **push) == 0
+        assert output.read_bytes() == ("source=" + SHA + "\n").encode()
+        output.unlink()
+    else:
+        assert shell(first, **push) != 0 and not output.exists()
+    for change in (
+        {"BEFORE": SHA},
+        {"GITHUB_REF": "refs/heads/main"},
+        {"GITHUB_SHA": ""},
+        {"GITHUB_SHA": SHA.upper()},
+        {"GITHUB_SHA": SHA[:-1]},
+        {"GITHUB_RUN_ATTEMPT": "2"},
+    ):
+        assert shell(first, **{**push, **change}) != 0 and not output.exists()
     del env["HOSTING"]
     assert shell(first) != 0 and not output.exists()
     env.update(BOUNDARY="success", REVISION="success", NATIVE="success")
@@ -283,12 +327,13 @@ def test_git_verifier_precedes_payload_execution(job):
     script = steps(job)[3]["run"]
     assert script.startswith("set -euo pipefail\n")
     verifier = (
-        'git show "$E2_VERIFIED:tests/update/verify_cha_payload.py" | '
+        'git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | '
         '"$tool" -I -S -B - "$stage" ' + job + " "
     )
-    before, after = script.split(verifier)
+    before, creation, after = script.split(verifier)
     assert 'git ls-tree -rz "$E2_VERIFIED"' in before
-    assert before.index('> "$stage/tree"') < before.index('tar -xf - -C "$stage/source"')
+    assert '> "$stage/tree"' in before and "archive" not in script and "tar -xf" not in script
+    assert creation == after.splitlines()[0] + " materialize\n"
     assert '"$tool" -I' not in before
     assert re.fullmatch("[a-f0-9]{64}", after.splitlines()[0])
     assert after.replace("# End CHA payload\n", "").splitlines()[1:] == [
@@ -340,3 +385,118 @@ def test_win_vault_exact_inventory(tmp_path):
     (source / "unused").mkdir()
     with pytest.raises(ValueError, match="unexpected directory"):
         verify(tmp_path, "winvault", digest)
+
+
+def test_raw_blobs_ignore_filters_and_eol(tmp_path, monkeypatch):
+    from tests.update.verify_cha_payload import materialize
+
+    monkeypatch.chdir(tmp_path)
+    for args in (
+        ["init", "-q"],
+        ["config", "core.autocrlf", "true"],
+        ["config", "core.eol", "crlf"],
+        ["config", "filter.poison.smudge", "exit 1"],
+        ["config", "filter.poison.required", "true"],
+    ):
+        subprocess.run(["git", *args], check=True)
+    (tmp_path / ".gitattributes").write_bytes(b"* text eol=crlf filter=poison\n")
+    data = {"lf": b"a\nb\n", "crlf": b"a\r\nb\r\n", "binary": b"\x00\xff\r\n\x1a", "empty": b""}
+    expected = {
+        name: subprocess.check_output(
+            ["git", "hash-object", "--no-filters", "-w", "--stdin"], input=raw
+        )
+        .strip()
+        .decode()
+        for name, raw in data.items()
+    }
+    root = tmp_path / "source"
+    root.mkdir()
+    materialize(root, expected)
+    assert {f.name: f.read_bytes() for f in root.iterdir()} == data
+    with pytest.raises(ValueError, match="nonempty"):
+        materialize(root, expected)
+
+
+@pytest.mark.parametrize("defect", ["size", "type", "oid", "truncate", "extra", "content", "exit"])
+def test_raw_batch_refuses_corruption(tmp_path, defect):
+    import hashlib
+    from tests.update.verify_cha_payload import materialize
+
+    raw = b"private-marker\n"
+    oid = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+    packet = f"{oid} blob {len(raw)}\n".encode() + raw + b"\n"
+    altered = {
+        "size": packet.replace(b" 15", b" -1"),
+        "type": packet.replace(b"blob", b"tree"),
+        "oid": b"0" * 40 + packet[40:],
+        "truncate": packet[:-1],
+        "extra": packet + b"x",
+        "content": packet.replace(b"marker", b"xxxxxx"),
+        "exit": packet,
+    }
+    with (
+        patch(
+            "tests.update.verify_cha_payload.subprocess.run",
+            return_value=Mock(stdout=altered[defect]),
+            side_effect=subprocess.CalledProcessError(1, "git") if defect == "exit" else None,
+        ),
+        pytest.raises((ValueError, subprocess.CalledProcessError)) as caught,
+    ):
+        materialize(tmp_path, {"file": oid})
+    assert "private-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "REPARSE",
+        "KIND",
+        "DEVICE",
+        "LINKS",
+        "ID_DIFF",
+        "VOLUME_DIFF",
+        "ID_MATCH",
+        "UNRESOLVED",
+        "QUERY",
+    ],
+)
+def test_windows_identity_diagnostics_never_authorize(reason):
+    from types import SimpleNamespace
+
+    from tests.update import windows_contracts as w
+
+    path = Path("private-marker")
+    files = Mock()
+    files.GetFileInformationByHandle.return_value = (
+        {"REPARSE": 0x400, "KIND": 16}.get(reason, 0),
+        None,
+        None,
+        None,
+        0x80000001,
+        0,
+        0,
+        2 if reason == "LINKS" else 1,
+        0x80000002,
+        0x80000003,
+    )
+    if reason == "QUERY":
+        files.GetFileInformationByHandle.side_effect = ValueError("private-marker")
+    files.GetFileType.return_value = 2 if reason == "DEVICE" else 1
+    files.GetFinalPathNameByHandle.return_value = "other-marker"
+    previous = SimpleNamespace(
+        st_dev=1 if reason == "VOLUME_DIFF" else 0x80000001,
+        st_ino=2 if reason == "ID_DIFF" else 0x8000000280000003,
+        st_file_attributes=0,
+    )
+    with pytest.raises((w.fs.LocalSigningCustodyError, ValueError)) as caught:
+        w.fs._qualify(
+            object(), path, (files, None, None), frozenset(), directory=False, custody=True
+        )
+    observed = w._failure(caught.value, {} if reason == "UNRESOLVED" else {path: previous})
+    prefix = "OBJECT_FILE_"
+    if reason in ("ID_DIFF", "VOLUME_DIFF", "ID_MATCH"):
+        prefix += "FINAL_PATH_"
+    elif reason in ("UNRESOLVED", "QUERY"):
+        prefix = "OBJECT_"
+    assert observed == prefix + reason
+    assert "marker" not in observed

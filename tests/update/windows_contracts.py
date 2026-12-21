@@ -109,11 +109,56 @@ def _relation(first, second):
         return "ROOT_IDENTITY_UNRESOLVED"
 
 
-def _failure(error):
+def _identity_failure(error, frame, snapshot):
+    """Classify a rejection only. A matching snapshot cannot authorize a read."""
+    data = frame.f_locals
+    if type(error) is not fs.LocalSigningCustodyError or error.args != (
+        "custody opened object is redirected or unsafe",
+    ):
+        return "OBJECT_QUERY"
+    try:
+        reason = data["rejection"]
+        if reason not in ("REPARSE", "KIND", "DEVICE", "LINKS", "FINAL_PATH"):
+            return "OBJECT_UNRESOLVED"
+        role = "FILE" if not data["directory"] else "PARENT" if data["custody"] else "ANCESTOR"
+        code = "OBJECT_" + role + "_" + reason
+        if reason != "FINAL_PATH":
+            return code
+        info = data["info"]
+        serial, high, low = info[4], info[8], info[9]
+        _require(all(type(x) is int and 0 <= x <= 0xFFFFFFFF for x in (serial, high, low)))
+        prior = snapshot[data["path"]]
+        _require(prior.st_ino and prior.st_dev and serial and (high or low))
+        _require(0 < prior.st_ino < 2**64 and 0 < prior.st_dev < 2**32)
+        _require(not prior.st_file_attributes & 0x400)
+        if prior.st_dev != serial:
+            return code + "_VOLUME_DIFF"
+        if prior.st_ino != (high << 32 | low):
+            return code + "_ID_DIFF"
+        return code + "_ID_MATCH"
+    except Exception:
+        return "OBJECT_UNRESOLVED"
+
+
+def _snapshot(path):
+    # Synthetic fixture only, before opening the reader. No traversal after a denial.
+    result = {}
+    try:
+        for part in (*reversed(path.parents), path):
+            info = part.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_file_attributes & 0x400:
+                break
+            result[part] = info
+    except Exception:
+        pass
+    return result
+
+
+def _failure(error, snapshot=None):
     # No paths, SIDs, credentials, exception messages or arbitrary error codes.
     stage = "UNCLASSIFIED"
     stages = {
-        fs._qualify.__code__: "OBJECT_IDENTITY",
+        fs._qualify.__code__: "OBJECT_QUERY",
         fs._qualify_volume.__code__: "VOLUME",
         fs._qualify_acl.__code__: "ACL_QUERY",
         fs.pinned_directory.__wrapped__.__code__: "PIN_DIRECTORY",
@@ -127,7 +172,10 @@ def _failure(error):
             code = acl_code(error)
             if code != "NTFS_ACL_UNKNOWN_QUERY":
                 return code
-        for frame in _frames(error):
+        frames = list(_frames(error))
+        if frames and frames[-1].f_code is fs._qualify.__code__ and not isinstance(error, OSError):
+            return _identity_failure(error, frames[-1], snapshot)
+        for frame in frames:
             stage = stages.get(frame.f_code, stage)
         number = getattr(error, "winerror", None)
         if type(number) is int:
@@ -154,12 +202,13 @@ def _probe(root: str | None) -> str:
         return "DIAGNOSTIC_INCOMPLETE"
     with tempfile.TemporaryDirectory(dir=root) as folder:
         path = write_test_key(Path(folder) / "key", b"utf8:synthetic")
+        snapshot = _snapshot(path)
         try:
             _require(read_trusted_hmac_key(path) == b"synthetic")
         except TrustedUpdateKeyError as error:
             code = acl_code(error.__context__ or error)
             if code == "NTFS_ACL_UNKNOWN_QUERY":
-                print("KEY_READ", _failure(error), flush=True)
+                print("KEY_READ", _failure(error, snapshot), flush=True)
                 return "UNKNOWN"
             print(code, flush=True)
             return "UNEXPECTED_DENIAL"
@@ -255,7 +304,12 @@ def _negative(root, kind, security, progress):
     progress[0] = "FIXTURE"
     path = write_test_key(root / "key", b"utf8:synthetic")
     progress[0] = "BASELINE_READ"
-    _require(read_trusted_hmac_key(path) == b"synthetic" and path.stat().st_nlink == 1)
+    snapshot = _snapshot(path)
+    try:
+        _require(read_trusted_hmac_key(path) == b"synthetic" and path.stat().st_nlink == 1)
+    except TrustedUpdateKeyError as error:
+        print(kind, "BASELINE_DETAIL", _failure(error, snapshot), flush=True)
+        raise
     target = {"ancestor": root, "parent": path.parent}.get(kind, path)
     alias = root / "alias"
     probe = path

@@ -184,8 +184,11 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -824,8 +827,11 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -885,8 +891,11 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -959,8 +968,11 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1068,12 +1080,14 @@ jobs:
             source_sha="$PR_HEAD"
           elif [[ "$EVENT" == push && "$JOB" == winvault-cha ]]; then
             test "$GITHUB_REF" = "refs/heads/$branch"
-            test "$BEFORE" = 916cb151c7cc96d992f1403e9a9533445a2ec281
+            test "$BEFORE" = 6bf137435b372d23acce1d000e6898de4a3df9c9
             source_sha="$GITHUB_SHA"
           else
             exit 1
           fi
-          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          export LC_ALL=C
+          test "${#source_sha}" = 40 || exit 1
+          case "$source_sha" in *[!0123456789abcdef]*) exit 1 ;; esac
           echo "source=$source_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1110,12 +1124,15 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
           # Pin both payload subtrees independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 4c4b2d0d04bc67d538d34971535d179fbfd03e72ae9783f7892ccef8ece9599d
+          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = e7a6a7a3e355c4cb0c171bc0ac8fbda7f8450917e74b2835e71b38ab7b78031e
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
       - name: Run isolated synthetic native contract
         id: native
@@ -1140,9 +1157,9 @@ jobs:
             bot_core/security/license_keyring.py bot_core/security/license_macos.py bot_core/security/license_dbus.py
           )
           git ls-tree -rz "$E2_VERIFIED" -- "${sources[@]}" > "$stage/tree"
-          git -c core.autocrlf=false archive "$E2_VERIFIED" -- "${sources[@]}" | tar -xf - -C "$stage/source"
-          # Verify before executing any extracted module, including the gate.
-          git show "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 23461eb449590d04c4e75f935032bdd7fc19794546e059b12313b12febc2406c
+          # Bind the raw batch to the inventory, then reopen and verify before handoff.
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 23461eb449590d04c4e75f935032bdd7fc19794546e059b12313b12febc2406c materialize
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 23461eb449590d04c4e75f935032bdd7fc19794546e059b12313b12febc2406c
           cd "$stage"
           "$tool" -I -S -B source/tests/update/winvault_gate.py
       - name: Reject incomplete WinVault execution

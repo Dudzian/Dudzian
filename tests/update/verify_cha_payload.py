@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 WINVAULT = {
@@ -38,7 +39,7 @@ def read_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def verify(stage: Path, job: str, tree_sha256: str) -> None:
+def inventory(stage: Path, job: str, tree_sha256: str) -> dict[str, str]:
     root = stage / "source"
     if not check_path(stage) or not check_path(root):
         raise ValueError("invalid root")
@@ -75,6 +76,61 @@ def verify(stage: Path, job: str, tree_sha256: str) -> None:
     else:
         raise ValueError("unexpected job")
 
+    return expected
+
+
+def check_blob(name: str, data: bytes, oid: str, phase: str) -> None:
+    header = f"blob {len(data)}\0".encode()
+    if hashlib.sha1(header + data).hexdigest() != oid:
+        # Only names from the digest-bound inventory, never content or arbitrary paths.
+        raise ValueError(f"Git blob mismatch {phase} {ascii(name)[:180]}")
+
+
+def materialize(root: Path, expected: dict[str, str]) -> None:
+    """Read raw blobs by full object ID. No checkout, filters or EOL conversion."""
+    if any(root.iterdir()):
+        raise ValueError("nonempty destination")
+    request = "".join(oid + "\n" for oid in expected.values()).encode("ascii")
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "cat-file", "--batch"],
+        input=request,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=90,
+        check=True,
+    )
+    raw = result.stdout
+    offset = 0
+    for name, oid in expected.items():
+        end = raw.find(b"\n", offset, offset + 80)
+        prefix = (oid + " blob ").encode("ascii")
+        if end < 0 or not raw.startswith(prefix, offset):
+            raise ValueError(f"Git batch header {ascii(name)[:180]}")
+        length = raw[offset + len(prefix) : end]
+        if not length.isdigit() or str(int(length)).encode() != length:
+            raise ValueError(f"Git batch size {ascii(name)[:180]}")
+        offset = end + 1 + int(length)
+        if raw[offset : offset + 1] != b"\n":
+            raise ValueError(f"Git batch framing {ascii(name)[:180]}")
+        data = raw[end + 1 : offset]
+        offset += 1
+        check_blob(name, data, oid, "object")
+        parent = root
+        for part in name.split("/")[:-1]:
+            parent /= part
+            parent.mkdir(exist_ok=True)
+            if not check_path(parent):
+                raise ValueError("invalid parent")
+        with (root / name).open("xb") as target:
+            if target.write(data) != len(data):
+                raise ValueError(f"short write {ascii(name)[:180]}")
+    if offset != len(raw):
+        raise ValueError("Git batch trailing data")
+
+
+def verify(stage: Path, job: str, tree_sha256: str) -> None:
+    expected = inventory(stage, job, tree_sha256)
+    root = stage / "source"
     # Use exact, case-sensitive relative names. Propagate directory enumeration errors.
     directories = {p.as_posix() for name in expected for p in Path(name).parents}
     pending = [root]
@@ -88,17 +144,18 @@ def verify(stage: Path, job: str, tree_sha256: str) -> None:
                 continue
             if name not in expected:
                 raise ValueError("unexpected path")
-            data = path.read_bytes()
-            header = f"blob {len(data)}\0".encode()
-            if hashlib.sha1(header + data).hexdigest() != expected.pop(name):
-                raise ValueError("Git blob mismatch")
+            check_blob(name, path.read_bytes(), expected.pop(name), "disk")
     if expected:
         raise ValueError("missing path")
 
 
 if __name__ == "__main__":
-    _, directory, profile, digest = sys.argv
+    _, directory, profile, digest, *action = sys.argv
     base = Path(directory).absolute()
+    if action == ["materialize"]:
+        materialize(base / "source", inventory(base, profile, digest))
+    elif action:
+        raise ValueError("unexpected operation")
     verify(base, profile, digest)
     allowed = {"source", "tree", "paths"} if profile == "winvault-cha" else {"source", "tree"}
     if {p.name for p in base.iterdir()} != allowed:

@@ -3010,12 +3010,14 @@ jobs:
             source_sha="$PR_HEAD"
           elif [[ "$EVENT" == push && "$JOB" == winvault-cha ]]; then
             test "$GITHUB_REF" = "refs/heads/$branch"
-            test "$BEFORE" = 916cb151c7cc96d992f1403e9a9533445a2ec281
+            test "$BEFORE" = 6bf137435b372d23acce1d000e6898de4a3df9c9
             source_sha="$GITHUB_SHA"
           else
             exit 1
           fi
-          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          export LC_ALL=C
+          test "${#source_sha}" = 40 || exit 1
+          case "$source_sha" in *[!0123456789abcdef]*) exit 1 ;; esac
           echo "source=$source_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -3052,12 +3054,15 @@ jobs:
           R10=9192bc1352a98852ffa971cb400bbcc891765c9f
           test "$(git show -s --format=%P "$R10")" = "$R9"
           test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
-          test "$(git show -s --format=%P HEAD)" = "$R10"
-          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$SOURCE")"
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          test "$(git show -s --format=%P HEAD)" = "$R11"
+          test "$(git rev-list --reverse "$BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
           # Pin source trees (including the deployment allowlist inputs) independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = 991b4a51d907c93e4c90edd4c53913aabe64639973b30f15bf9f85186192d1a0
+          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = 8be8d81b8180f462ffd935bc9564addabba3c356fab89a8353a9aff0597e4bef
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
       - name: Run isolated synthetic native contract
         id: native
@@ -3078,12 +3083,12 @@ jobs:
           stage="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/vault.XXXXXXXX")"
           mkdir "$stage/source"
           # Begin CHA payload
-          git show "$E2_VERIFIED:tests/update/cha.sources" > "$stage/paths"
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/cha.sources" > "$stage/paths"
           mapfile -t sources < "$stage/paths"
           git ls-tree -rz "$E2_VERIFIED" -- bot_core tests "${sources[@]}" > "$stage/tree"
-          git -c core.autocrlf=false archive "$E2_VERIFIED" -- bot_core tests "${sources[@]}" | tar -xf - -C "$stage/source"
-          # Verify before executing any extracted module, including the gate.
-          git show "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha 7e561ec5cb0f01e52b1db4355859b87ab7d1fff9417c6c21f04bb2c29af25eef
+          # Bind the raw batch to the inventory, then reopen and verify before handoff.
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha 9c592bb31ff1ed9d37dd6cf2db5dde7adc014eaeb2d2836fd6c389ac6197d089 materialize
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha 9c592bb31ff1ed9d37dd6cf2db5dde7adc014eaeb2d2836fd6c389ac6197d089
           # End CHA payload
           cd "$stage"
           "$tool" -I -S -B source/tests/update/winvault_gate.py
