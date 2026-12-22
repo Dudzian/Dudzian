@@ -56,16 +56,99 @@ def test_native_node_moved_once():
     assert not hasattr(windows_contracts, "_vault")
 
 
+def _git_bash(search_path: list[str]) -> Path:
+    """Require one Git for Windows root on the trusted runner PATH."""
+    roots: set[Path] = set()
+    for entry in search_path:
+        directory = Path(entry.strip('"'))
+        if not directory.is_absolute():
+            continue
+        git = directory / "git.exe"
+        if not git.is_file():
+            continue
+        git = git.resolve(strict=True)
+        parent = git.parent
+        if parent.name.lower() == "bin" and parent.parent.name.lower() in {
+            "mingw64",
+            "mingw32",
+            "usr",
+        }:
+            root = parent.parent.parent
+        elif parent.name.lower() in {"cmd", "bin"}:
+            root = parent.parent
+        else:
+            raise ValueError("Unsupported Git layout")
+        roots.add(root)
+    if len(roots) != 1:
+        raise ValueError("Missing or ambiguous Git installation")
+    root = roots.pop()
+    shell = root / "bin/bash.exe"
+    for component in (shell, root / "usr/bin/msys-2.0.dll"):
+        if not component.is_file() or component.resolve(strict=True) != component:
+            raise ValueError("Incomplete or redirected Git installation")
+    return shell
+
+
+@pytest.mark.parametrize("folder", ["cmd", "bin", "mingw64/bin", "usr/bin", "Portable Git/cmd"])
+def test_git_bash_layout(tmp_path, folder):
+    root = tmp_path.resolve() / "Git"
+    git = root / folder / "git.exe"
+    if folder.startswith("Portable"):
+        root = root / "Portable Git"
+    for path in (git, root / "bin/bash.exe", root / "usr/bin/msys-2.0.dll", root / "cmd/git.exe"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert _git_bash([str(git.parent), str(root / "cmd")]) == root / "bin/bash.exe"
+
+
+def test_git_bash_refuses_missing_incomplete_or_ambiguous_installation(tmp_path):
+    (tmp_path / "bash.exe").touch()
+    paths = [str(tmp_path)]
+    with pytest.raises(ValueError):
+        _git_bash(paths)
+    for folder in ("Git", "Portable"):
+        root = tmp_path / folder
+        (root / "cmd").mkdir(parents=True)
+        (root / "cmd/git.exe").touch()
+        paths.append(str(root / "cmd"))
+        with pytest.raises(ValueError):
+            _git_bash(paths)
+        for path in (root / "bin/bash.exe", root / "usr/bin/msys-2.0.dll"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    with pytest.raises(ValueError):
+        _git_bash(paths)
+
+
+def test_revision_pins():
+    revisions = [
+        step
+        for flow in ("ci", "security-3280")
+        for job in workflow(flow).values()
+        for step in job.get("steps", [])
+        if step.get("name") == "Verify the source revision and base"
+    ]
+    assert len(revisions) == 6
+    assert (
+        sum(
+            step["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}" for step in revisions
+        )
+        == 4
+    )
+    for step in revisions:
+        assert "HISTORICAL_BASE=1bf0da2bf74c0b8fbde7e5af2c751667ae924683" in step["run"]
+        assert "AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db" in step["run"]
+        assert "R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd" in step["run"]
+        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R13_HEAD }}"
+        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R13_TREE }}"
+
+
 @pytest.mark.parametrize("job", gate.JOBS)
 def test_actual_first_and_last_steps(job, tmp_path):
     output = tmp_path / "output"
     # A relative output avoids passing a Windows drive path to a POSIX shell.
     # Select Git Bash explicitly on Windows (System32/bash may be WSL).
-    bash = shutil.which("bash")
-    if os.name == "nt":
-        git = shutil.which("git.exe")
-        assert git
-        bash = str(Path(git).resolve().parents[1] / "bin/bash.exe")
+    bash = str(_git_bash(os.get_exec_path())) if os.name == "nt" else shutil.which("bash")
     assert bash and Path(bash).is_file()
     env = dict(
         {
@@ -87,7 +170,10 @@ def test_actual_first_and_last_steps(job, tmp_path):
         PR_REPO="Dudzian/Dudzian",
         PR_HEAD=SHA,
         PR_BRANCH="security-3280-final-integration",
-        PR_BASE="1bf0da2bf74c0b8fbde7e5af2c751667ae924683",
+        PR_BASE="a6b623077cab2f6fa37c03f7b3f2afb37b6032db",
+        PR_TARGET="main",
+        GITHUB_REF="refs/pull/3306/merge",
+        PIN_HEAD=SHA,
     )
     first, *_, last = steps(job)
 
@@ -117,6 +203,11 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ("PR_HEAD", SHA[:-1] + "\n"),
         ("PR_REPO", "fork/repo"),
         ("PR_BASE", SHA),
+        ("PR_BASE", "1bf0da2bf74c0b8fbde7e5af2c751667ae924683"),
+        ("PR_TARGET", "other"),
+        ("GITHUB_REF", "refs/pull/3306/head"),
+        ("PIN_HEAD", ""),
+        ("PIN_HEAD", "b" * 40),
         ("DRAFT", "false"),
         ("GITHUB_RUN_ATTEMPT", "2"),
     ):
@@ -137,6 +228,7 @@ def test_actual_first_and_last_steps(job, tmp_path):
         assert shell(first, **push) != 0 and not output.exists()
     for change in (
         {"BEFORE": SHA},
+        {"BEFORE": "acde84a6035b9b806cb4ddc5b8881f2114f339cd"},
         {"GITHUB_REF": "refs/heads/main"},
         {"GITHUB_SHA": ""},
         {"GITHUB_SHA": SHA.upper()},

@@ -297,10 +297,17 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
     git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture")
     head = git("rev-parse", "HEAD")
     event = tmp_path / "event.json"
-    event.write_text("{}")
+    payload = {
+        "repository": {"full_name": "Dudzian/Dudzian"},
+        "ref": "refs/heads/main",
+        "after": head,
+    }
+    event.write_text(json.dumps(payload))
     env = dict(
         os.environ,
         GITHUB_EVENT_NAME="push",
+        GITHUB_SHA=head,
+        GITHUB_REF=payload["ref"],
         GITHUB_SERVER_URL="https://github.com",
         GITHUB_REPOSITORY="Dudzian/Dudzian",
         GITHUB_EVENT_PATH=str(event),
@@ -337,16 +344,33 @@ def test_sarif_summary_requires_local_run_and_checkout(tmp_path):
             check=True,
         )
         report = json.loads((tmp_path / "codeql-alert-54-summary.json").read_text())
-        assert report["status"] == ("COMPLETE" if count is not None else "INCONCLUSIVE")
-        assert report["target_location_count"] == count
-        assert report["unresolved_locations"] is (count is None)
-
-        assert report["schema_version"] == 3 and report["qualification"] == "UNQUALIFIED"
+        assert report["schema_version"] == 4 and report["qualification"] == "UNQUALIFIED"
+        assert report["status"] == "INCONCLUSIVE"
+        assert report["target_location_count"] is report["counts"] is None
+        assert report["unresolved_locations"] is True
+        assert report.get("document_location_count") == count
+        if report["reason"] != "CHECKOUT":
+            assert report["analysis_revision"] == head
         if count is None:
-            assert report["counts"] is None and report["reason"] != "NONE"
-            if report["reason"] != "CHECKOUT":
-                assert report["analysis_revision"] == head
-        return report["counts"]
+            assert report["reason"] not in ("NONE", "MISSING_TARGET_COVERAGE_PROOF")
+            assert "document_counts" not in report
+            return None
+        assert report["reason"] == "MISSING_TARGET_COVERAGE_PROOF"
+        assert report["checkout_stage"] == "VERIFIED"
+        return report["document_counts"]
+
+    partial = copy.deepcopy(valid)
+    partial["artifacts"] = [{"location": {"uri": "other.py"}, "roles": ["analysisTarget"]}]
+    partial["invocations"][0]["arguments"] = ["--include=other.py"]
+    partial["results"] = []
+    check([partial], 0)
+    unexpected = checkout / "extra.py"
+    unexpected.touch()
+    check([valid])
+    unexpected.unlink()
+    event.write_text(json.dumps({**payload, "repository": {"full_name": "other/repo"}}))
+    check([valid])
+    event.write_text(json.dumps(payload))
 
     assert check([valid], 1)["locations"]["reported_violation"] == 1
     for kind, group in (
