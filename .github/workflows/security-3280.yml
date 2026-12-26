@@ -158,8 +158,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -210,8 +210,11 @@ jobs:
           R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
           test "$(git show -s --format=%P "$R13")" = "$R12"
           test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
-          test "$(git show -s --format=%P HEAD)" = "$R13"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          test "$(git show -s --format=%P HEAD)" = "$R14"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -824,8 +827,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -876,8 +879,11 @@ jobs:
           R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
           test "$(git show -s --format=%P "$R13")" = "$R12"
           test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
-          test "$(git show -s --format=%P HEAD)" = "$R13"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          test "$(git show -s --format=%P HEAD)" = "$R14"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -912,8 +918,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -964,8 +970,11 @@ jobs:
           R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
           test "$(git show -s --format=%P "$R13")" = "$R12"
           test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
-          test "$(git show -s --format=%P HEAD)" = "$R13"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          test "$(git show -s --format=%P HEAD)" = "$R14"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -1012,8 +1021,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1064,8 +1073,11 @@ jobs:
           R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
           test "$(git show -s --format=%P "$R13")" = "$R12"
           test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
-          test "$(git show -s --format=%P HEAD)" = "$R13"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          test "$(git show -s --format=%P HEAD)" = "$R14"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1131,7 +1143,17 @@ jobs:
           retention-days: 3
 
   winvault:
-    if: github.repository == 'Dudzian/Dudzian' && vars.SECURITY_3280_R14_PROFILE == 'native-only-v1' && vars.SECURITY_3280_R14_HEAD != '' && vars.SECURITY_3280_R14_TREE != '' && vars.SECURITY_3280_R14_INTEGRATION_TREE == vars.SECURITY_3280_R14_TREE && ((github.event_name == 'pull_request' && github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' && github.head_ref == 'security-3280-final-integration' && github.event.pull_request.head.sha == vars.SECURITY_3280_R14_HEAD))
+    if: >-
+      github.repository == 'Dudzian/Dudzian' && github.repository_id == '1062027034' &&
+      github.run_attempt == '1' && vars.SECURITY_3280_R15_PROFILE == 'native-only-v2' &&
+      vars.SECURITY_3280_R15_HEAD != '' && vars.SECURITY_3280_R15_TREE != '' &&
+      vars.SECURITY_3280_R15_INTEGRATION_TREE == vars.SECURITY_3280_R15_TREE &&
+      github.event.before == '6bf137435b372d23acce1d000e6898de4a3df9c9' &&
+      github.event.after == vars.SECURITY_3280_R15_HEAD &&
+      ((github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+        github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' &&
+        github.head_ref == 'security-3280-final-integration' && github.base_ref == 'main' &&
+        github.event.pull_request.head.sha == vars.SECURITY_3280_R15_HEAD))
     runs-on: windows-2025
     permissions:
       contents: read
@@ -1153,12 +1175,16 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BRANCH: ${{ github.head_ref }}
           PR_TARGET: ${{ github.base_ref }}
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
-          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R14_INTEGRATION_TREE }}
-          PROFILE: ${{ vars.SECURITY_3280_R14_PROFILE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R15_INTEGRATION_TREE }}
+          PROFILE: ${{ vars.SECURITY_3280_R15_PROFILE }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          ACTION: ${{ github.event.action }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
         run: |
           set -euo pipefail
           test "$HOSTING" = github-hosted
@@ -1167,9 +1193,16 @@ jobs:
           test "$JOB" = winvault
           test "$REPO" = Dudzian/Dudzian
           test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REPOSITORY_ID" = 1062027034
+          test "$BEFORE" = 6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$GITHUB_SHA" = "$EVENT_SHA"
+          export LC_ALL=C
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           branch=security-3280-final-integration
           AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db
           if [[ "$EVENT" == pull_request ]]; then
+            test "$ACTION" = synchronize
+            test "$PR_REPO_ID" = "$GITHUB_REPOSITORY_ID"
             test "$PR" = 3306
             test "$DRAFT" = true
             test "$PR_REPO" = "$REPO"
@@ -1178,15 +1211,11 @@ jobs:
             test "$PR_TARGET" = main
             test "$GITHUB_REF" = refs/pull/3306/merge
             source_sha="$PR_HEAD"
-          elif [[ "$EVENT" == push && "$JOB" == winvault-cha ]]; then
-            test "$GITHUB_REF" = "refs/heads/$branch"
-            test "$BEFORE" = 6bf137435b372d23acce1d000e6898de4a3df9c9
-            source_sha="$GITHUB_SHA"
           else
             exit 1
           fi
-          export LC_ALL=C
-          test "$PROFILE" = native-only-v1
+          test "$AFTER" = "$source_sha"
+          test "$PROFILE" = native-only-v2
           test "${#PIN_TREE}" = 40
           case "$PIN_TREE" in *[!0123456789abcdef]*) exit 1 ;; esac
           test "$PIN_TREE" = "$PIN_INTEGRATION"
@@ -1203,8 +1232,10 @@ jobs:
         id: revision
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R15_INTEGRATION_TREE }}
+          EVENT_SHA: ${{ github.sha }}
           SOURCE: ${{ steps.boundary.outputs.source }}
           BASE: 'a6b623077cab2f6fa37c03f7b3f2afb37b6032db'
         run: |
@@ -1248,12 +1279,35 @@ jobs:
           R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
           test "$(git show -s --format=%P "$R13")" = "$R12"
           test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
-          test "$(git show -s --format=%P HEAD)" = "$R13"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          test "$(git show -s --format=%P HEAD)" = "$R14"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
           # Pin both payload subtrees independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 0a579eb42bf70b4c0e00d738bf328c772426155c62bd2eb7efe4cf6694b4d4d2
+          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 8d9dc669ce9a335ad9a41145960e9ec09701a4b0459ef5352300c5fa4eb7ebfa
+          test "$GITHUB_SHA" = "$EVENT_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Fetch the event object without checkout. A moved merge ref invalidates this run.
+            export GIT_TERMINAL_PROMPT=0
+            git -c credential.helper= -c http.followRedirects=false fetch --atomic \
+              --no-tags --no-recurse-submodules --no-write-fetch-head \
+              https://github.com/Dudzian/Dudzian.git \
+              "$GITHUB_SHA:refs/diagnostic/event" \
+              refs/pull/3306/merge:refs/diagnostic/current
+            test "$(git rev-parse --verify refs/diagnostic/event)" = "$GITHUB_SHA"
+            test "$(git rev-parse --verify refs/diagnostic/current)" = "$GITHUB_SHA"
+            test "$(git cat-file -t "$GITHUB_SHA")" = commit
+            actual=$(git cat-file commit "$GITHUB_SHA" | git hash-object -t commit --stdin)
+            test "$actual" = "$GITHUB_SHA"
+            test "$(git show -s --format=%P "$GITHUB_SHA")" = "$AUTHORIZED_MAIN $SOURCE"
+            test "$(git rev-parse --verify "$GITHUB_SHA^{tree}")" = "$PIN_INTEGRATION"
+          else
+            exit 1
+          fi
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
       - name: Run isolated synthetic native contract
         id: native

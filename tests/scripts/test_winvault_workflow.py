@@ -140,8 +140,9 @@ def test_revision_pins():
         assert "AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db" in step["run"]
         assert "R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd" in step["run"]
         assert "R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725" in step["run"]
-        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R14_HEAD }}"
-        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R14_TREE }}"
+        assert "R14=229051af6f6208f5d68324fb6220c2a75775359c" in step["run"]
+        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R15_HEAD }}"
+        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R15_TREE }}"
 
 
 @pytest.mark.parametrize("job", gate.JOBS)
@@ -165,6 +166,13 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ARCH="X64",
         JOB=job,
         REPO="Dudzian/Dudzian",
+        GITHUB_REPOSITORY_ID="1062027034",
+        PR_REPO_ID="1062027034",
+        ACTION="synchronize",
+        BEFORE="6bf137435b372d23acce1d000e6898de4a3df9c9",
+        AFTER=SHA,
+        GITHUB_SHA="c" * 40,
+        EVENT_SHA="c" * 40,
         EVENT="pull_request",
         PR="3306",
         DRAFT="true",
@@ -177,7 +185,7 @@ def test_actual_first_and_last_steps(job, tmp_path):
         PIN_HEAD=SHA,
         PIN_TREE=SHA,
         PIN_INTEGRATION=SHA,
-        PROFILE="native-only-v1",
+        PROFILE="native-only-v2",
     )
     first, *_, last = steps(job)
 
@@ -200,6 +208,20 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ("SYSTEM", "Linux"),
         ("ARCH", "ARM64"),
         ("JOB", "regression"),
+        ("GITHUB_REPOSITORY_ID", "0"),
+        ("PR_REPO_ID", "0"),
+        ("ACTION", "opened"),
+        ("ACTION", "reopened"),
+        ("ACTION", "ready_for_review"),
+        ("ACTION", ""),
+        ("BEFORE", ""),
+        ("BEFORE", SHA),
+        ("AFTER", ""),
+        ("AFTER", "d" * 40),
+        ("GITHUB_SHA", ""),
+        ("GITHUB_SHA", SHA),
+        ("EVENT_SHA", "e" * 40),
+        ("PROFILE", "native-only-v1"),
         ("PR_HEAD", ""),
         ("PR_HEAD", SHA[:-1]),
         ("PR_HEAD", SHA + "a"),
@@ -223,6 +245,9 @@ def test_actual_first_and_last_steps(job, tmp_path):
         assert not output.exists()
     push = dict(
         EVENT="push",
+        EVENT_SHA=SHA,
+        FORCED="false",
+        DELETED="false",
         GITHUB_REF="refs/heads/security-3280-final-integration",
         BEFORE="6bf137435b372d23acce1d000e6898de4a3df9c9",
         GITHUB_SHA=SHA,
@@ -235,6 +260,12 @@ def test_actual_first_and_last_steps(job, tmp_path):
     else:
         assert shell(first, **push) != 0 and not output.exists()
     for change in (
+        {"FORCED": "true"},
+        {"FORCED": ""},
+        {"DELETED": "true"},
+        {"DELETED": ""},
+        {"AFTER": ""},
+        {"AFTER": "d" * 40},
         {"BEFORE": SHA},
         {"BEFORE": "acde84a6035b9b806cb4ddc5b8881f2114f339cd"},
         {"GITHUB_REF": "refs/heads/main"},
