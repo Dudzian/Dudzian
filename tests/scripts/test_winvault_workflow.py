@@ -139,8 +139,9 @@ def test_revision_pins():
         assert "HISTORICAL_BASE=1bf0da2bf74c0b8fbde7e5af2c751667ae924683" in step["run"]
         assert "AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db" in step["run"]
         assert "R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd" in step["run"]
-        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R13_HEAD }}"
-        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R13_TREE }}"
+        assert "R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725" in step["run"]
+        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R14_HEAD }}"
+        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R14_TREE }}"
 
 
 @pytest.mark.parametrize("job", gate.JOBS)
@@ -174,6 +175,9 @@ def test_actual_first_and_last_steps(job, tmp_path):
         PR_TARGET="main",
         GITHUB_REF="refs/pull/3306/merge",
         PIN_HEAD=SHA,
+        PIN_TREE=SHA,
+        PIN_INTEGRATION=SHA,
+        PROFILE="native-only-v1",
     )
     first, *_, last = steps(job)
 
@@ -207,6 +211,10 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ("PR_TARGET", "other"),
         ("GITHUB_REF", "refs/pull/3306/head"),
         ("PIN_HEAD", ""),
+        ("PIN_TREE", ""),
+        ("PIN_INTEGRATION", "b" * 40),
+        ("PROFILE", "full"),
+        ("PROFILE", ""),
         ("PIN_HEAD", "b" * 40),
         ("DRAFT", "false"),
         ("GITHUB_RUN_ATTEMPT", "2"),
@@ -592,3 +600,22 @@ def test_windows_identity_diagnostics_never_authorize(reason):
         prefix = "OBJECT_"
     assert observed == prefix + reason
     assert "marker" not in observed
+
+
+def test_native_forbids_ml_before_import_and_denies_wheel_redirects():
+    with patch.dict(gate.sys.modules, {"lightgbm": Mock()}), pytest.raises(RuntimeError):
+        gate.require_no_ml()
+    with (
+        patch.object(gate.importlib.util, "find_spec", return_value=object()),
+        pytest.raises(RuntimeError),
+    ):
+        gate.require_no_ml()
+    with (
+        patch.object(gate.importlib.util, "find_spec", return_value=None),
+        patch.object(gate.sys, "modules", {}),
+    ):
+        gate.require_no_ml()
+    with pytest.raises(PermissionError):
+        gate.deny_network("import", ("lightgbm.basic",))
+    with pytest.raises(PermissionError):
+        gate.NoRedirect().redirect_request()

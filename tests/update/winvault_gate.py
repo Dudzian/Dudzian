@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -68,6 +69,7 @@ def identity(job: str) -> str:
 
 def runtime(job: str) -> str:
     token = identity(job)
+    require_no_ml()
     require(__debug__ and sys.flags.isolated and sys.flags.no_site)
     require(sys.platform == "win32" and sys.version_info[:3] == (3, 11, 9))
     require(platform.machine().upper() == "AMD64" and struct.calcsize("P") == 8)
@@ -102,8 +104,14 @@ def pins(job: str, data: bytes) -> dict[str, tuple[str, str]]:
     return selected
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise PermissionError("Wheel redirect denied")
+
+
 def download(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=30) as response:
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(url, timeout=30) as response:
         require(response.geturl() == url and response.status == 200)
         return bytes(response.read(32 * 1024 * 1024))
 
@@ -198,7 +206,14 @@ def run(job: str) -> None:
     evidence(job, child)
 
 
+def require_no_ml() -> None:
+    require(not any(name.lower().split(".")[0] == "lightgbm" for name in sys.modules.copy()))
+    require(importlib.util.find_spec("lightgbm") is None)
+
+
 def deny_network(event: str, args: tuple[object, ...]) -> None:
+    if event == "import" and str(args[0]).lower().split(".")[0] == "lightgbm":
+        raise PermissionError("LightGBM forbidden during native validation")
     if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
         raise PermissionError("No network during native validation")
 
@@ -284,11 +299,13 @@ def child_main(job: str) -> None:
     if job == "winvault":
         lib = Path.cwd().parent / "lib"
         sys.path.extend([str(lib), str(Path.cwd())])
+        require_no_ml()
         from tests.update.winvault_probe import _vault
 
         _vault()
     else:
         cha_paths()
+        require_no_ml()
         cha_origins()
         cha()
 

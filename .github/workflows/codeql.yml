@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   analyze:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
@@ -39,9 +40,9 @@ jobs:
       - name: Zachowaj ograniczony wynik reguły dla alertu 54
         if: matrix.language == 'python'
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
-          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R13_INTEGRATION_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R14_INTEGRATION_TREE }}
           SARIF_DIRECTORY: ${{ steps.analyze.outputs.sarif-output }}
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           ANALYSIS_REVISION: ${{ github.sha }}

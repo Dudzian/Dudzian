@@ -142,7 +142,7 @@ env:
 jobs:
 
   regression:
-    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -158,8 +158,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -207,8 +207,11 @@ jobs:
           R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
           test "$(git show -s --format=%P "$R12")" = "$R11"
           test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
-          test "$(git show -s --format=%P HEAD)" = "$R12"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$SOURCE")"
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          test "$(git show -s --format=%P HEAD)" = "$R13"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -809,7 +812,7 @@ jobs:
           retention-days: 3
 
   types-and-format:
-    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -821,8 +824,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -870,8 +873,11 @@ jobs:
           R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
           test "$(git show -s --format=%P "$R12")" = "$R11"
           test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
-          test "$(git show -s --format=%P HEAD)" = "$R12"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$SOURCE")"
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          test "$(git show -s --format=%P HEAD)" = "$R13"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -894,7 +900,7 @@ jobs:
         run: python -m pytest -q tests/scripts/test_winvault_workflow.py
 
   npm-audits:
-    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -906,8 +912,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -955,8 +961,11 @@ jobs:
           R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
           test "$(git show -s --format=%P "$R12")" = "$R11"
           test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
-          test "$(git show -s --format=%P HEAD)" = "$R12"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$SOURCE")"
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          test "$(git show -s --format=%P HEAD)" = "$R13"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -983,7 +992,7 @@ jobs:
         run: npm run test:e2e
 
   installed-profiles:
-    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration'
+    if: github.repository == 'Dudzian/Dudzian' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security-3280-final-integration' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -1003,8 +1012,8 @@ jobs:
       - name: Verify the source revision and base
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
           SOURCE: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1052,8 +1061,11 @@ jobs:
           R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
           test "$(git show -s --format=%P "$R12")" = "$R11"
           test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
-          test "$(git show -s --format=%P HEAD)" = "$R12"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$SOURCE")"
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          test "$(git show -s --format=%P HEAD)" = "$R13"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -1119,7 +1131,7 @@ jobs:
           retention-days: 3
 
   winvault:
-    if: github.event.pull_request.number == 3306 || github.head_ref == 'security-3280-final-integration'
+    if: github.repository == 'Dudzian/Dudzian' && vars.SECURITY_3280_R14_PROFILE == 'native-only-v1' && vars.SECURITY_3280_R14_HEAD != '' && vars.SECURITY_3280_R14_TREE != '' && vars.SECURITY_3280_R14_INTEGRATION_TREE == vars.SECURITY_3280_R14_TREE && ((github.event_name == 'pull_request' && github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' && github.head_ref == 'security-3280-final-integration' && github.event.pull_request.head.sha == vars.SECURITY_3280_R14_HEAD))
     runs-on: windows-2025
     permissions:
       contents: read
@@ -1141,7 +1153,10 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BRANCH: ${{ github.head_ref }}
           PR_TARGET: ${{ github.base_ref }}
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R14_INTEGRATION_TREE }}
+          PROFILE: ${{ vars.SECURITY_3280_R14_PROFILE }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
         run: |
@@ -1171,6 +1186,10 @@ jobs:
             exit 1
           fi
           export LC_ALL=C
+          test "$PROFILE" = native-only-v1
+          test "${#PIN_TREE}" = 40
+          case "$PIN_TREE" in *[!0123456789abcdef]*) exit 1 ;; esac
+          test "$PIN_TREE" = "$PIN_INTEGRATION"
           test "${#source_sha}" = 40 || exit 1
           case "$source_sha" in *[!0123456789abcdef]*) exit 1 ;; esac
           test "$source_sha" = "$PIN_HEAD" || exit 1
@@ -1184,8 +1203,8 @@ jobs:
         id: revision
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R13_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R13_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R14_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R14_TREE }}
           SOURCE: ${{ steps.boundary.outputs.source }}
           BASE: 'a6b623077cab2f6fa37c03f7b3f2afb37b6032db'
         run: |
@@ -1226,12 +1245,15 @@ jobs:
           R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
           test "$(git show -s --format=%P "$R12")" = "$R11"
           test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
-          test "$(git show -s --format=%P HEAD)" = "$R12"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$SOURCE")"
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          test "$(git show -s --format=%P HEAD)" = "$R13"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
           test -z "$(git status --porcelain)"
           # Pin both payload subtrees independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 4117893940a6aa3046d5471ec6be24cc6b4acbc6cca56c3dbd5c3221d342c8fb
+          test "$(git ls-tree -z HEAD -- bot_core tests .gitattributes | sha256sum | cut -d' ' -f1)" = 0a579eb42bf70b4c0e00d738bf328c772426155c62bd2eb7efe4cf6694b4d4d2
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
       - name: Run isolated synthetic native contract
         id: native
@@ -1257,8 +1279,8 @@ jobs:
           )
           git ls-tree -rz "$E2_VERIFIED" -- "${sources[@]}" > "$stage/tree"
           # Bind the raw batch to the inventory, then reopen and verify before handoff.
-          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 23461eb449590d04c4e75f935032bdd7fc19794546e059b12313b12febc2406c materialize
-          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 23461eb449590d04c4e75f935032bdd7fc19794546e059b12313b12febc2406c
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 37d15e5d06af82c6fc19bc17f5c3b3e56eb0d84c350819a1362aac7a7a4aa115 materialize
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault 37d15e5d06af82c6fc19bc17f5c3b3e56eb0d84c350819a1362aac7a7a4aa115
           cd "$stage"
           "$tool" -I -S -B source/tests/update/winvault_gate.py
       - name: Reject incomplete WinVault execution

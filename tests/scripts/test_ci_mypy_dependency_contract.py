@@ -40,7 +40,10 @@ def test_native_mypy_jobs_use_dev_extra_from_required_wheelhouse(
     assert job["name"] == check_name
     if job_id == "mypy-core-linux":
         assert job["permissions"] == {"contents": "read"}
-    assert job["if"] == "github.event_name != 'schedule'"
+    assert (
+        job["if"]
+        == "github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
+    )
     assert job["needs"] == "prepare-wheelhouse"
     assert not job.get("continue-on-error", False)
     steps = {step["name"]: step for step in job["steps"]}

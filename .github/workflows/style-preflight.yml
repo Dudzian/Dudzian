@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   ruff-format:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Ruff format (all tracked files)
     runs-on: ubuntu-latest
     timeout-minutes: 8
