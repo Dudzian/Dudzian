@@ -28,12 +28,21 @@ def steps(job):
 @pytest.mark.parametrize("job", gate.JOBS)
 def test_independent_machine_and_closed_steps(job):
     spec = workflow("ci" if job == "winvault-cha" else "security-3280")[job]
+    assert "github.event_name == 'pull_request'" in spec["if"]
+    assert "github.event_name == 'push'" not in spec["if"]
+    assert "vars.SECURITY_3280_R17_PROFILE == 'native-only-v4'" in spec["if"]
     assert spec["runs-on"] == "windows-2025" and spec["permissions"] == {"contents": "read"}
     assert not set(spec) & {"needs", "services", "container", "environment", "continue-on-error"}
     boundary, checkout, revision, native, terminal = spec["steps"]
     assert boundary["id"] == "boundary" and "uses" not in boundary
     for name, context in [("HOSTING", "environment"), ("SYSTEM", "os"), ("ARCH", "arch")]:
         assert boundary["env"][name] == "${{ runner." + context + " }}"
+    assert boundary["env"]["TARGET_REPO_ID"] == "${{ github.event.pull_request.base.repo.id }}"
+    assert boundary["env"]["TARGET_REPO"] == "${{ github.event.pull_request.base.repo.full_name }}"
+    assert (
+        'test "$(git show -s --format=%P "$GITHUB_SHA")" = "$AUTHORIZED_MAIN $SOURCE"'
+        in revision["run"]
+    )
     assert checkout["with"]["persist-credentials"] is False
     assert checkout["with"]["ref"] == "${{ steps.boundary.outputs.source }}"
     assert re.fullmatch("actions/checkout@[a-f0-9]{40}", checkout["uses"])
@@ -141,8 +150,45 @@ def test_revision_pins():
         assert "R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd" in step["run"]
         assert "R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725" in step["run"]
         assert "R14=229051af6f6208f5d68324fb6220c2a75775359c" in step["run"]
-        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R15_HEAD }}"
-        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R15_TREE }}"
+        assert "R15=bf95249bdd73c138cac3b66ffea596ea6c567861" in step["run"]
+        assert 'test "$(git show -s --format=%P HEAD)" = "$R15"' in step["run"]
+        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R17_HEAD }}"
+        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R17_TREE }}"
+
+
+def test_revision_status_requires_success_and_empty_output(tmp_path):
+    bash = str(_git_bash(os.get_exec_path())) if os.name == "nt" else shutil.which("bash")
+    assert bash
+    blocks = [
+        step["run"]
+        for flow in ("ci", "security-3280")
+        for job in workflow(flow).values()
+        for step in job.get("steps", [])
+        if step.get("name") == "Verify the source revision and base"
+    ]
+    assert len(blocks) == 6
+    for block in blocks:
+        lines = block.splitlines()
+        (index,) = (i for i, line in enumerate(lines) if "git status --porcelain" in line)
+        # Exercise the actual guard without errexit. A failed read must stop the shell.
+        guard = "\n".join(lines[index : index + 2])
+        for rc, text in [(0, ""), (0, "?? new"), (0, "\n"), (1, ""), (128, ""), (1, "partial")]:
+            result = subprocess.run(
+                [
+                    bash,
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    'git() { printf "%s" "$SAMPLE"; return "$RC"; }\n' + guard + "\necho accepted",
+                ],
+                env={**os.environ, "SAMPLE": text, "RC": str(rc)},
+                cwd=tmp_path,
+                capture_output=True,
+                timeout=15,
+            )
+            clean = rc == 0 and not text
+            assert (result.returncode == 0) == clean
+            assert (b"accepted" in result.stdout) == clean
 
 
 @pytest.mark.parametrize("job", gate.JOBS)
@@ -168,8 +214,10 @@ def test_actual_first_and_last_steps(job, tmp_path):
         REPO="Dudzian/Dudzian",
         GITHUB_REPOSITORY_ID="1062027034",
         PR_REPO_ID="1062027034",
+        TARGET_REPO="Dudzian/Dudzian",
+        TARGET_REPO_ID="1062027034",
         ACTION="synchronize",
-        BEFORE="6bf137435b372d23acce1d000e6898de4a3df9c9",
+        BEFORE="bf95249bdd73c138cac3b66ffea596ea6c567861",
         AFTER=SHA,
         GITHUB_SHA="c" * 40,
         EVENT_SHA="c" * 40,
@@ -185,7 +233,7 @@ def test_actual_first_and_last_steps(job, tmp_path):
         PIN_HEAD=SHA,
         PIN_TREE=SHA,
         PIN_INTEGRATION=SHA,
-        PROFILE="native-only-v2",
+        PROFILE="native-only-v4",
     )
     first, *_, last = steps(job)
 
@@ -198,9 +246,10 @@ def test_actual_first_and_last_steps(job, tmp_path):
             timeout=15,
         ).returncode
 
-    assert shell(first) == 0
-    assert output.read_text().strip() == "source=" + SHA
-    output.unlink()
+    for base in (env["PR_BASE"], "1bf0da2bf74c0b8fbde7e5af2c751667ae924683"):
+        assert shell(first, PR_BASE=base) == 0
+        assert output.read_text().strip() == "source=" + SHA
+        output.unlink()
     for key, value in (
         ("HOSTING", "self-hosted"),
         ("HOSTING", ""),
@@ -229,7 +278,15 @@ def test_actual_first_and_last_steps(job, tmp_path):
         ("PR_HEAD", SHA[:-1] + "\n"),
         ("PR_REPO", "fork/repo"),
         ("PR_BASE", SHA),
-        ("PR_BASE", "1bf0da2bf74c0b8fbde7e5af2c751667ae924683"),
+        ("PR_BASE", ""),
+        ("PR_BASE", env["PR_BASE"].upper()),
+        ("PR_BASE", env["PR_BASE"] + "\n"),
+        ("PR_BASE", "0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781"),
+        ("TARGET_REPO_ID", "0"),
+        ("TARGET_REPO", "other/repo"),
+        ("PR", "3307"),
+        ("PROFILE", "native-only-v2"),
+        ("PROFILE", "native-only-v3"),
         ("PR_TARGET", "other"),
         ("GITHUB_REF", "refs/pull/3306/head"),
         ("PIN_HEAD", ""),
@@ -249,16 +306,11 @@ def test_actual_first_and_last_steps(job, tmp_path):
         FORCED="false",
         DELETED="false",
         GITHUB_REF="refs/heads/security-3280-final-integration",
-        BEFORE="6bf137435b372d23acce1d000e6898de4a3df9c9",
+        BEFORE="bf95249bdd73c138cac3b66ffea596ea6c567861",
         GITHUB_SHA=SHA,
         PR_HEAD="",
     )
-    if job == "winvault-cha":
-        assert shell(first, **push) == 0
-        assert output.read_bytes() == ("source=" + SHA + "\n").encode()
-        output.unlink()
-    else:
-        assert shell(first, **push) != 0 and not output.exists()
+    assert shell(first, **push) != 0 and not output.exists()
     for change in (
         {"FORCED": "true"},
         {"FORCED": ""},

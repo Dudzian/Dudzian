@@ -40,9 +40,9 @@ jobs:
       - name: Zachowaj ograniczony wynik reguły dla alertu 54
         if: matrix.language == 'python'
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
-          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R15_INTEGRATION_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
           SARIF_DIRECTORY: ${{ steps.analyze.outputs.sarif-output }}
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           ANALYSIS_REVISION: ${{ github.sha }}

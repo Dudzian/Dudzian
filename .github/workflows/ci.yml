@@ -2974,18 +2974,15 @@ jobs:
   winvault-cha:
     if: >-
       github.repository == 'Dudzian/Dudzian' && github.repository_id == '1062027034' &&
-      github.run_attempt == '1' && vars.SECURITY_3280_R15_PROFILE == 'native-only-v2' &&
-      vars.SECURITY_3280_R15_HEAD != '' && vars.SECURITY_3280_R15_TREE != '' &&
-      vars.SECURITY_3280_R15_INTEGRATION_TREE == vars.SECURITY_3280_R15_TREE &&
-      github.event.before == '6bf137435b372d23acce1d000e6898de4a3df9c9' &&
-      github.event.after == vars.SECURITY_3280_R15_HEAD &&
-      ((github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
-        github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' &&
-        github.head_ref == 'security-3280-final-integration' && github.base_ref == 'main' &&
-        github.event.pull_request.head.sha == vars.SECURITY_3280_R15_HEAD)
-       || (github.event_name == 'push' && github.ref == 'refs/heads/security-3280-final-integration' &&
-           github.sha == vars.SECURITY_3280_R15_HEAD &&
-           github.event.forced == false && github.event.deleted == false))
+      github.run_attempt == '1' && vars.SECURITY_3280_R17_PROFILE == 'native-only-v4' &&
+      vars.SECURITY_3280_R17_HEAD != '' && vars.SECURITY_3280_R17_TREE != '' &&
+      vars.SECURITY_3280_R17_INTEGRATION_TREE == vars.SECURITY_3280_R17_TREE &&
+      github.event.before == 'bf95249bdd73c138cac3b66ffea596ea6c567861' &&
+      github.event.after == vars.SECURITY_3280_R17_HEAD &&
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+      github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' &&
+      github.head_ref == 'security-3280-final-integration' && github.base_ref == 'main' &&
+      github.event.pull_request.head.sha == vars.SECURITY_3280_R17_HEAD
     runs-on: windows-2025
     permissions:
       contents: read
@@ -3007,11 +3004,13 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BRANCH: ${{ github.head_ref }}
           PR_TARGET: ${{ github.base_ref }}
-          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
-          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R15_INTEGRATION_TREE }}
-          PROFILE: ${{ vars.SECURITY_3280_R15_PROFILE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
+          PROFILE: ${{ vars.SECURITY_3280_R17_PROFILE }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          TARGET_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          TARGET_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
           ACTION: ${{ github.event.action }}
@@ -3028,7 +3027,7 @@ jobs:
           test "$REPO" = Dudzian/Dudzian
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$GITHUB_REPOSITORY_ID" = 1062027034
-          test "$BEFORE" = 6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$BEFORE" = bf95249bdd73c138cac3b66ffea596ea6c567861
           test "$GITHUB_SHA" = "$EVENT_SHA"
           export LC_ALL=C
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -3041,20 +3040,19 @@ jobs:
             test "$DRAFT" = true
             test "$PR_REPO" = "$REPO"
             test "$PR_BRANCH" = "$branch"
-            test "$PR_BASE" = "$AUTHORIZED_MAIN"
+            test "$TARGET_REPO" = "$REPO"
+            test "$TARGET_REPO_ID" = "$GITHUB_REPOSITORY_ID"
+            # Metadata only. The merge commit must still have the authorized main as parent 1.
+            observed_pr_base=1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+            test "$PR_BASE" = "$AUTHORIZED_MAIN" || test "$PR_BASE" = "$observed_pr_base"
             test "$PR_TARGET" = main
             test "$GITHUB_REF" = refs/pull/3306/merge
             source_sha="$PR_HEAD"
-          elif [[ "$EVENT" == push ]]; then
-            test "$GITHUB_REF" = "refs/heads/$branch"
-            test "$FORCED" = false
-            test "$DELETED" = false
-            source_sha="$GITHUB_SHA"
           else
             exit 1
           fi
           test "$AFTER" = "$source_sha"
-          test "$PROFILE" = native-only-v2
+          test "$PROFILE" = native-only-v4
           test "${#PIN_TREE}" = 40
           case "$PIN_TREE" in *[!0123456789abcdef]*) exit 1 ;; esac
           test "$PIN_TREE" = "$PIN_INTEGRATION"
@@ -3071,9 +3069,9 @@ jobs:
         id: revision
         shell: bash
         env:
-          PIN_HEAD: ${{ vars.SECURITY_3280_R15_HEAD }}
-          PIN_TREE: ${{ vars.SECURITY_3280_R15_TREE }}
-          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R15_INTEGRATION_TREE }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
           EVENT_SHA: ${{ github.sha }}
           SOURCE: ${{ steps.boundary.outputs.source }}
           BASE: 'a6b623077cab2f6fa37c03f7b3f2afb37b6032db'
@@ -3121,12 +3119,17 @@ jobs:
           R14=229051af6f6208f5d68324fb6220c2a75775359c
           test "$(git show -s --format=%P "$R14")" = "$R13"
           test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
-          test "$(git show -s --format=%P HEAD)" = "$R14"
-          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$SOURCE")"
+          R15=bf95249bdd73c138cac3b66ffea596ea6c567861
+          test "$(git show -s --format=%P "$R15")" = "$R14"
+          test "$(git rev-parse "$R15^{tree}")" = 746de6fc1661ee9d2b965612b2d3b9541b991f80
+          test "$(git show -s --format=%P HEAD)" = "$R15"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$R15" "$SOURCE")"
           test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
-          test -z "$(git status --porcelain)"
+          # Preserve trailing newlines by appending a marker only after a successful read.
+          status_output=$(git status --porcelain --untracked-files=all && printf '.') || exit 1
+          test "$status_output" = . || exit 1
           # Pin source trees (including the deployment allowlist inputs) independently of the event SHA.
-          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = 70bd1f3f3a61dfd64b4b58020d74b921504dfd3328a2439331c53bacc74fc309
+          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = fb978f8a5a433b7098bfcb1942b1491b564fca795142882c3796f85ae72eafa6
           test "$GITHUB_SHA" = "$EVENT_SHA"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -3136,7 +3139,11 @@ jobs:
               --no-tags --no-recurse-submodules --no-write-fetch-head \
               https://github.com/Dudzian/Dudzian.git \
               "$GITHUB_SHA:refs/diagnostic/event" \
+              refs/heads/main:refs/diagnostic/main \
+              refs/heads/security-3280-final-integration:refs/diagnostic/head \
               refs/pull/3306/merge:refs/diagnostic/current
+            test "$(git rev-parse --verify refs/diagnostic/main)" = "$AUTHORIZED_MAIN"
+            test "$(git rev-parse --verify refs/diagnostic/head)" = "$SOURCE"
             test "$(git rev-parse --verify refs/diagnostic/event)" = "$GITHUB_SHA"
             test "$(git rev-parse --verify refs/diagnostic/current)" = "$GITHUB_SHA"
             test "$(git cat-file -t "$GITHUB_SHA")" = commit
@@ -3144,8 +3151,6 @@ jobs:
             test "$actual" = "$GITHUB_SHA"
             test "$(git show -s --format=%P "$GITHUB_SHA")" = "$AUTHORIZED_MAIN $SOURCE"
             test "$(git rev-parse --verify "$GITHUB_SHA^{tree}")" = "$PIN_INTEGRATION"
-          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            test "$GITHUB_SHA" = "$SOURCE"
           else
             exit 1
           fi
@@ -3173,8 +3178,8 @@ jobs:
           mapfile -t sources < "$stage/paths"
           git ls-tree -rz "$E2_VERIFIED" -- bot_core tests "${sources[@]}" > "$stage/tree"
           # Bind the raw batch to the inventory, then reopen and verify before handoff.
-          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha 9c001197720f630996e0dcb2bf2dcf84eb6cfec6bf49d507b797999aa8dad671 materialize
-          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha 9c001197720f630996e0dcb2bf2dcf84eb6cfec6bf49d507b797999aa8dad671
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha b1e3f99fcfd530eb08c2c226b52b8e8cc3f70c8298e9c3ffb483238d8d93d0a8 materialize
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha b1e3f99fcfd530eb08c2c226b52b8e8cc3f70c8298e9c3ffb483238d8d93d0a8
           # End CHA payload
           cd "$stage"
           "$tool" -I -S -B source/tests/update/winvault_gate.py
