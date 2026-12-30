@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from bot_core.security.guards import (
     CapabilityGuard,
+    CapabilityGuardInput,
     LicenseCapabilityError,
+    USE_GLOBAL_CAPABILITY_GUARD,
     get_capability_guard,
 )
 
@@ -58,19 +61,29 @@ class TradingSessionController:
         self.ai_manager = ai_manager
         self.exchange = exchange_manager
         self.market_intel = market_intel
+        self._capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD
         self._reserved_slot: str | None = None
         self._notifier = notifier
 
     # ------------------------------------------------------------------
     def _resolve_guard(self) -> CapabilityGuard | None:
-        guard = getattr(self.state, "capability_guard", None)
-        if isinstance(guard, CapabilityGuard):
-            return guard
-        try:
-            return get_capability_guard()
-        except Exception:  # pragma: no cover - defensywne logowanie
-            logger.debug("Brak globalnego strażnika licencyjnego", exc_info=True)
-            return None
+        bound_guard = self._capability_guard
+        if not isinstance(bound_guard, EllipsisType):
+            return bound_guard
+        guard: CapabilityGuard | None = self.state.capability_guard
+        if not isinstance(guard, CapabilityGuard):
+            if (
+                guard is not None
+                or self.state.license_capabilities is not None
+                or self.state.license_path is not None
+            ):
+                raise LicenseCapabilityError(
+                    "Brak strażnika dla skonfigurowanej licencji sesji handlowej.",
+                    capability="auto_trader",
+                )
+            guard = get_capability_guard()
+        self._capability_guard = guard
+        return guard
 
     # ------------------------------------------------------------------
     def _ensure_license_allows_start(self, guard: CapabilityGuard) -> str:
@@ -110,34 +123,31 @@ class TradingSessionController:
     def start(self) -> None:
         if self.state.running:
             return
-        guard = self._resolve_guard()
         slot_kind: str | None = None
-        reserved = False
-        if guard is not None:
-            try:
+        try:
+            guard = self._resolve_guard()
+            if guard is not None:
                 slot_kind = self._ensure_license_allows_start(guard)
                 guard.reserve_slot(slot_kind)
-                reserved = True
-            except LicenseCapabilityError as exc:
-                logger.warning("Blokada licencyjna przy starcie sesji: %s", exc)
-                self.state.status.set(str(exc))
-                notice_var = getattr(self.state, "license_notice", None)
-                if hasattr(notice_var, "set"):
-                    try:
-                        notice_var.set(str(exc))
-                    except Exception:  # pragma: no cover - defensywne logowanie
-                        logger.debug(
-                            "Nie udało się zaktualizować komunikatu licencji", exc_info=True
-                        )
-                self._notify_error("Licencja", str(exc))
-                return
+        except LicenseCapabilityError as exc:
+            logger.warning("Blokada licencyjna przy starcie sesji: %s", exc)
+            self.state.status.set(str(exc))
+            notice_var = getattr(self.state, "license_notice", None)
+            set_notice = getattr(notice_var, "set", None)
+            if callable(set_notice):
+                try:
+                    set_notice(str(exc))
+                except Exception:  # pragma: no cover - defensywne logowanie
+                    logger.debug("Nie udało się zaktualizować komunikatu licencji", exc_info=True)
+            self._notify_error("Licencja", str(exc))
+            return
 
         try:
             self.ensure_exchange()
         except Exception as exc:  # pragma: no cover - reakcja UI
             logger.exception("Nie udało się uruchomić sesji")
             self.state.status.set("Błąd przy uruchamianiu sesji")
-            if guard is not None and reserved and slot_kind:
+            if guard is not None and slot_kind is not None:
                 try:
                     guard.release_slot(slot_kind)
                 except Exception:  # pragma: no cover - defensywne logowanie
@@ -148,17 +158,14 @@ class TradingSessionController:
 
         self.state.running = True
         self.state.status.set("Sesja handlowa uruchomiona")
-        if guard is not None and reserved and slot_kind:
-            self._reserved_slot = slot_kind
-        else:
-            self._reserved_slot = None
+        self._reserved_slot = slot_kind
 
     # ------------------------------------------------------------------
     def stop(self) -> None:
         if not self.state.running:
             return
-        guard = self._resolve_guard()
-        if guard is not None and self._reserved_slot:
+        guard = self._capability_guard
+        if isinstance(guard, CapabilityGuard) and self._reserved_slot:
             try:
                 guard.release_slot(self._reserved_slot)
             except Exception:  # pragma: no cover - defensywne logowanie
@@ -204,4 +211,7 @@ class TradingSessionController:
 
         from bot_core.runtime.journal import aggregate_decision_statistics
 
-        return aggregate_decision_statistics(journal, start=since, end=until)
+        statistics: Mapping[str, object] = aggregate_decision_statistics(
+            journal, start=since, end=until
+        )
+        return statistics

@@ -5,7 +5,9 @@ import threading
 import time
 from types import MethodType, SimpleNamespace
 from contextlib import suppress
-from typing import Sequence
+from typing import Sequence, cast
+from unittest.mock import Mock
+from collections.abc import Mapping
 
 import pytest
 
@@ -16,6 +18,7 @@ from bot_core.decision.models import DecisionEvaluation
 from bot_core.exchanges.base import Environment
 from bot_core.exchanges.streaming import LocalLongPollStream, StreamBatch
 from bot_core.observability.metrics import MetricsRegistry
+from bot_core.runtime.journal import TradingDecisionEvent
 from bot_core.runtime.pipeline import (
     DecisionAwareSignalSink,
     InMemoryStrategySignalSink,
@@ -38,7 +41,7 @@ class _DummyHistoryFeed:
 
 class _DummyJournal:
     def __init__(self) -> None:
-        self.events = []
+        self.events: list[TradingDecisionEvent] = []
 
     def record(self, event) -> None:  # pragma: no cover - prosty bufor
         self.events.append(event)
@@ -113,7 +116,7 @@ def test_build_streaming_feed_uses_adapter_metrics_registry(
         def __init__(self, metrics: MetricsRegistry) -> None:
             self._metrics = metrics
 
-    bootstrap = SimpleNamespace(adapter=_StubAdapter(registry))
+    bootstrap = Mock(spec_set=["adapter"], adapter=_StubAdapter(registry))
     stream_settings = {
         "base_url": "http://127.0.0.1:9999",
         "public_path": "/stream/demo/public",
@@ -130,7 +133,7 @@ def test_build_streaming_feed_uses_adapter_metrics_registry(
         adapter_settings={"stream": stream_settings},
         stream=EnvironmentStreamConfig(),
     )
-    captured: dict[str, MetricsRegistry | None] = {}
+    captured: dict[str, MetricsRegistry | bool | None] = {}
 
     class _StubStream:
         def __init__(self, *_, **kwargs) -> None:
@@ -342,14 +345,14 @@ def test_multi_strategy_runtime_start_stream_async_and_shutdown() -> None:
 
     async def _run() -> None:
         runtime = pipeline_module.MultiStrategyRuntime(
-            bootstrap=SimpleNamespace(),
+            bootstrap=Mock(spec_set=[]),
             scheduler=SimpleNamespace(),
             data_feed=SimpleNamespace(),
             signal_sink=SimpleNamespace(),
             strategies={},
             schedules=(),
             capital_policy=SimpleNamespace(),
-            stream_feed=stream,
+            stream_feed=cast(StreamingStrategyFeed, stream),
         )
 
         task = runtime.start_stream_async()
@@ -379,34 +382,27 @@ def test_multi_strategy_runtime_shutdown_cancels_task_and_stops_scheduler() -> N
     scheduler = _StubScheduler()
 
     runtime = pipeline_module.MultiStrategyRuntime(
-        bootstrap=SimpleNamespace(),
+        bootstrap=Mock(spec_set=[]),
         scheduler=SimpleNamespace(),
         data_feed=SimpleNamespace(),
         signal_sink=SimpleNamespace(),
         strategies={},
         schedules=(),
         capital_policy=SimpleNamespace(),
-        stream_feed=stream,
+        stream_feed=cast(StreamingStrategyFeed, stream),
         optimization_scheduler=scheduler,  # type: ignore[arg-type]
     )
 
-    class _StubTask:
-        def __init__(self) -> None:
-            self.cancelled = False
+    async def close_active_stream() -> None:
+        task = runtime.start_stream_async()
+        assert isinstance(task, asyncio.Task)
+        await asyncio.sleep(0)
+        assert not task.done()
+        await runtime.shutdown_async()
+        assert task.cancelled()
 
-        def cancel(self) -> None:
-            self.cancelled = True
-
-        def done(self) -> bool:
-            return False
-
-    task = _StubTask()
-    runtime.stream_feed_task = task  # type: ignore[assignment]
-
-    runtime.shutdown()
-
-    assert task.cancelled is True
-    assert stream.stop_calls == 1
+    asyncio.run(close_active_stream())
+    assert stream.stop_async_calls == 1
     assert scheduler.stop_calls == 1
     assert runtime.stream_feed_task is None
 
@@ -989,6 +985,9 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
 
     history_with_candidates = sink.evaluation_history(include_candidates=True)
     assert len(history_with_candidates) == 3
+    assert isinstance(history_with_candidates[-1]["candidate"], Mapping)
+    assert isinstance(history_with_candidates[0]["model_selection"], Mapping)
+    assert isinstance(history_with_candidates[-1]["thresholds"], Mapping)
     assert history_with_candidates[-1]["candidate"]["metadata"]["generated_at"] == (
         "2024-05-01T00:00:00+00:00"
     )
@@ -1002,6 +1001,9 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
     assert history_without_candidates[1]["model_name"] == "gbm_v3"
 
     summary = sink.evaluation_summary_v2()
+    assert isinstance(summary["latest_model_selection"], Mapping)
+    assert isinstance(summary["latest_thresholds"], Mapping)
+    assert isinstance(summary["latest_candidate"], Mapping)
     assert summary["total"] == 3
     assert summary["accepted"] == 2
     assert summary["rejected"] == 1
@@ -1415,6 +1417,7 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
     assert summary["unique_models"] == 3
     assert summary["models_with_accepts"] == 2
     model_breakdown = summary["model_breakdown"]
+    assert isinstance(model_breakdown, Mapping)
     gbm_v1_metrics = model_breakdown["gbm_v1"]["metrics"]
     assert gbm_v1_metrics["net_edge_bps"]["accepted_sum"] == pytest.approx(6.5)
     assert gbm_v1_metrics["expected_value_minus_cost_bps"]["accepted_sum"] == pytest.approx(6.6)
@@ -1464,6 +1467,7 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
     assert summary["unique_actions"] == 2
     assert summary["actions_with_accepts"] == 1
     action_breakdown = summary["action_breakdown"]
+    assert isinstance(action_breakdown, Mapping)
     enter_metrics = action_breakdown["enter"]["metrics"]
     assert enter_metrics["net_edge_bps"]["accepted_sum"] == pytest.approx(14.6)
     assert enter_metrics["expected_value_minus_cost_bps"]["accepted_sum"] == pytest.approx(16.0)
@@ -1473,6 +1477,7 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
     assert summary["strategies_with_accepts"] == 1
     assert summary["strategy_usage"] == {"daily": 3}
     strategy_breakdown = summary["strategy_breakdown"]
+    assert isinstance(strategy_breakdown, Mapping)
     strategy_metrics = strategy_breakdown["daily"]["metrics"]
     assert strategy_metrics["net_edge_bps"]["total_sum"] == pytest.approx(15.6)
     assert strategy_metrics["expected_value_minus_cost_bps"]["total_sum"] == pytest.approx(14.7)
@@ -1481,6 +1486,7 @@ def test_decision_aware_sink_exposes_history_and_summary() -> None:
     assert summary["unique_symbols"] == 2
     assert summary["symbols_with_accepts"] == 2
     symbol_breakdown = summary["symbol_breakdown"]
+    assert isinstance(symbol_breakdown, Mapping)
     eth_metrics = symbol_breakdown["ETH/USDT"]["metrics"]
     assert eth_metrics["expected_value_minus_cost_bps"]["total_sum"] == pytest.approx(8.1)
     btc_metrics = symbol_breakdown["BTC/USDT"]["metrics"]
@@ -2495,7 +2501,14 @@ def test_decision_aware_sink_batch_cap_zero_filters_all_autonomous_open_and_keep
 
 def test_build_decision_sink_passes_batch_cap_from_decision_engine_config() -> None:
     base_sink = InMemoryStrategySignalSink()
-    bootstrap = SimpleNamespace(
+    bootstrap = Mock(
+        spec_set=[
+            "decision_orchestrator",
+            "risk_engine",
+            "decision_engine_config",
+            "environment",
+            "decision_journal",
+        ],
         decision_orchestrator=SimpleNamespace(),
         risk_engine=SimpleNamespace(),
         decision_engine_config=SimpleNamespace(

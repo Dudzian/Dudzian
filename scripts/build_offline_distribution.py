@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from deploy.packaging.offline_distribution import build_offline_distribution
-from scripts._cli_common import parse_signing_key
+from scripts._offline_update_cli import (
+    OfflineUpdateParser,
+    add_release_key_options,
+    read_release_key,
+)
 
 
 def _parse_metadata(entries: list[str]) -> dict[str, Any]:
@@ -21,9 +25,7 @@ def _parse_metadata(entries: list[str]) -> dict[str, Any]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Buduje paczkę .dudzianpkg do dystrybucji offline."
-    )
+    parser = OfflineUpdateParser(description="Buduje paczkę .dudzianpkg do dystrybucji offline.")
     parser.add_argument("--payload", required=True, help="Katalog z artefaktami aktualizacji")
     parser.add_argument("--output", required=True, help="Ścieżka docelowa paczki .dudzianpkg")
     parser.add_argument("--package-id", required=True, help="Identyfikator pakietu aktualizacji")
@@ -32,7 +34,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--metadata", nargs="*", default=[], help="Dodatkowe metadane w formacie klucz=wartość"
     )
-    parser.add_argument("--signing-key", help="Klucz HMAC w formacie KEY_ID=SECRET")
+    add_release_key_options(parser)
     parser.add_argument("--manifest-output", help="Ścieżka do zapisu manifestu JSON")
     parser.add_argument("--rotation-registry", help="Plik rejestru rotacji fingerprintów")
     parser.add_argument(
@@ -53,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     metadata = _parse_metadata(args.metadata) if args.metadata else {}
-    key_id, signing_key = parse_signing_key(args.signing_key)
+    key_id, signing_key = read_release_key(args)
 
     result = build_offline_distribution(
         package_id=args.package_id,

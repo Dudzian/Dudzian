@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping
+from typing import Any, Dict, Iterable, Mapping, cast
 
 from bot_core.strategies.catalog import (
     DEFAULT_STRATEGY_CATALOG,
@@ -24,6 +24,8 @@ from bot_core.security.license import validate_license_from_config
 from bot_core.security.license_service import LicenseService, LicenseServiceError
 from bot_core.security.update import verify_update_bundle
 from deploy.packaging.build_pyinstaller_bundle import build_bundle as build_pyinstaller_bundle
+
+from scripts._offline_update_cli import OfflineUpdateParser, SingleKeyFile, read_package_key_file
 
 LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +67,7 @@ def _load_state(path: Path) -> Dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return {"environments": {}}
-    return data
+    return cast(dict[str, Any], data)
 
 
 def _save_state(path: Path, state: Mapping[str, Any]) -> None:
@@ -337,7 +339,7 @@ def _require_capability_guard(result) -> CapabilityGuard:
     capabilities = getattr(result, "capabilities", None)
     if guard is None or capabilities is None:
         raise SystemExit("Licencja offline nie dostarczyła capabilities – operacja zabroniona.")
-    return guard
+    return cast(CapabilityGuard, guard)
 
 
 def cmd_verify_update(
@@ -348,19 +350,16 @@ def cmd_verify_update(
     bundle_dir = Path(args.bundle_dir).expanduser().resolve()
     signature_path = Path(args.signature).expanduser().resolve() if args.signature else None
 
+    key_bytes = (
+        read_package_key_file(args.signing_key_file, strip=False)
+        if args.signing_key_file is not None
+        else None
+    )
     license_result = None
     if args.core_config:
         license_result = _resolve_license_result(Path(args.core_config).expanduser().resolve())
     else:
         license_result = _resolve_license_result(env.config_path)
-
-    key_bytes = None
-    if args.signing_key:
-        key_candidate = Path(args.signing_key)
-        if key_candidate.exists():
-            key_bytes = key_candidate.read_bytes()
-        else:
-            key_bytes = args.signing_key.encode("utf-8")
 
     result = verify_update_bundle(
         manifest_path=manifest_path,
@@ -381,6 +380,7 @@ def cmd_verify_update(
                 },
                 "signature_valid": result.signature_valid,
                 "signature_checked": result.signature_checked,
+                "authenticity_verified": result.signature_checked and result.signature_valid,
                 "license_ok": result.license_ok,
                 "artifact_checks": result.artifact_checks,
                 "errors": result.errors,
@@ -432,14 +432,14 @@ def cmd_status(
             entry["strategies"] = definition_summaries
             entry["license_tiers"] = sorted(
                 {
-                    payload.get("license_tier")
+                    cast(str, payload["license_tier"])
                     for payload in definition_summaries
                     if payload.get("license_tier")
                 }
             )
             capabilities = sorted(
                 {
-                    payload.get("capability")
+                    cast(str, payload["capability"])
                     for payload in definition_summaries
                     if payload.get("capability")
                 }
@@ -482,14 +482,14 @@ def cmd_status(
 
                 license_tiers = sorted(
                     {
-                        entry.get("license_tier")
+                        cast(str, entry["license_tier"])
                         for entry in schedule_entries
                         if entry.get("license_tier")
                     }
                 )
                 capability_set = sorted(
                     {
-                        entry.get("capability")
+                        cast(str, entry["capability"])
                         for entry in schedule_entries
                         if entry.get("capability")
                     }
@@ -510,7 +510,9 @@ def cmd_status(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Local orchestrator for OEM environments")
+    parser: argparse.ArgumentParser = OfflineUpdateParser(
+        description="Local orchestrator for OEM environments"
+    )
     parser.add_argument(
         "--state-file",
         default="var/orchestrator/state.json",
@@ -695,7 +697,12 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--manifest", required=True)
     verify_parser.add_argument("--bundle-dir", required=True)
     verify_parser.add_argument("--signature")
-    verify_parser.add_argument("--signing-key")
+    verify_parser.add_argument(
+        "--signing-key-file",
+        type=Path,
+        action=SingleKeyFile,
+        help="Chroniony plik z bajtami klucza",
+    )
     verify_parser.add_argument("--core-config")
     verify_parser.set_defaults(func=cmd_verify_update)
 
@@ -715,7 +722,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     command = args.command
     state_path = Path(args.state_file).expanduser().resolve()
 
-    kwargs = {"environments": environments}
+    kwargs: dict[str, Any] = {"environments": environments}
     if command in {"bundle", "launch", "status"}:
         kwargs["state_path"] = state_path
 

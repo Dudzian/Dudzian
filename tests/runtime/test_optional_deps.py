@@ -16,8 +16,14 @@ class _DummyModule(types.ModuleType):
         raise AttributeError(name)
 
 
-def _reload_module(name: str):
-    sys.modules.pop(name, None)
+def _reload_module(name: str, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    parent_name, _, attribute = name.rpartition(".")
+    parent_namespace = vars(importlib.import_module(parent_name))
+    # Canonical imports update both entries. Track both before probing so
+    # other tests keep the same module as their already imported functions.
+    monkeypatch.setitem(parent_namespace, attribute, parent_namespace.get(attribute))
+    monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    del sys.modules[name]
     return importlib.import_module(name)
 
 
@@ -68,7 +74,7 @@ def test_exchanges_missing_dependency_is_scoped(monkeypatch) -> None:
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
 
-    ex = _reload_module("bot_core.exchanges")
+    ex = _reload_module("bot_core.exchanges", monkeypatch)
     assert isinstance(ex.KrakenSpotAdapter, type)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -88,10 +94,8 @@ def test_exchanges_does_not_mask_non_import_errors(monkeypatch) -> None:
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
-    sys.modules.pop("bot_core.exchanges", None)
-
     with pytest.raises(AttributeError):
-        importlib.import_module("bot_core.exchanges")
+        _reload_module("bot_core.exchanges", monkeypatch)
 
 
 def test_bootstrap_import_tolerates_missing_adapter_dependency(monkeypatch) -> None:
@@ -107,8 +111,7 @@ def test_bootstrap_import_tolerates_missing_adapter_dependency(monkeypatch) -> N
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
 
-    sys.modules.pop("bot_core.runtime.bootstrap", None)
-    importlib.import_module("bot_core.runtime.bootstrap")
+    _reload_module("bot_core.runtime.bootstrap", monkeypatch)
 
 
 @pytest.mark.parametrize(
@@ -194,6 +197,17 @@ def test_runtime_bootstrap_fallbacks_raise_diagnostic_runtime_errors() -> None:
     assert "optional dependency" in validator_message
     assert "bot_core.security" in validator_message
 
+    assert isinstance(module.LicenseService, type)
+    with pytest.raises(RuntimeError, match="LicenseService") as license_exc:
+        module.LicenseService(verify_key_hex="test-fixture")
+    assert isinstance(license_exc.value.__cause__, ModuleNotFoundError)
+
+    capability_error = module.LicenseCapabilityError(
+        "synthetic denied environment", capability="environment"
+    )
+    assert type(capability_error).__name__ == "LicenseCapabilityError"
+    assert capability_error.capability == "environment"
+
 
 def test_runtime_bootstrap_does_not_mask_non_optional_import_errors() -> None:
     module_path = Path(__file__).resolve().parents[2] / "bot_core" / "runtime" / "bootstrap.py"
@@ -230,11 +244,7 @@ def test_require_yaml_preserves_cause(monkeypatch, module_name: str) -> None:
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
 
-    if module_name == "bot_core.observability.io":
-        module_path = Path(__file__).resolve().parents[2] / "bot_core" / "observability" / "io.py"
-        module = _load_module_from_path(module_name, module_path)
-    else:
-        module = _reload_module(module_name)
+    module = _reload_module(module_name, monkeypatch)
 
     with pytest.raises(RuntimeError) as excinfo:
         module._require_yaml()

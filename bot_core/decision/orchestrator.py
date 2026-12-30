@@ -12,6 +12,7 @@ from typing import Callable, Mapping, MutableMapping, Sequence
 import numpy as np
 
 from bot_core.ai import DecisionModelInference, MarketRegime, ModelScore
+from bot_core.ai._license import ensure_ai_signals_enabled
 from bot_core.ai.repository import FilesystemModelRepository, ModelRepository
 from bot_core.decision.bandits import BanditRecommendation, StrategyAdvisor
 from bot_core.decision.bandit_advisors import DefaultStrategyBanditAdvisor
@@ -20,6 +21,11 @@ from bot_core.decision.costs import DecisionCostResolver
 from bot_core.decision.evaluators import DecisionEvaluator
 from bot_core.decision.reports import ModelQualityReport, load_latest_quality_report
 from bot_core.reporting.model_quality import DEFAULT_QUALITY_DIR
+from bot_core.security.guards import (
+    CapabilityGuardInput,
+    USE_GLOBAL_CAPABILITY_GUARD,
+    resolve_capability_guard,
+)
 
 # ---------------------------------------------------------------------
 # Backward compatibility for legacy tests (pre-refactor)
@@ -96,8 +102,10 @@ class DecisionOrchestrator(DecisionProvider):
         cost_resolver: DecisionCostResolverProtocol | None = None,
         evaluator: DecisionEvaluator | None = None,
         metrics: DecisionMetricSet | None = None,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
     ) -> None:
         self._config = config
+        self._capability_guard = resolve_capability_guard(capability_guard)
         self._cost_resolver: DecisionCostResolverProtocol = cost_resolver or DecisionCostResolver(
             penalty_cost_bps=self._config.penalty_cost_bps
         )
@@ -141,6 +149,9 @@ class DecisionOrchestrator(DecisionProvider):
         *,
         set_default: bool = False,
     ) -> None:
+        ensure_ai_signals_enabled(
+            "podłączania modelu Decision Engine", capability_guard=self._capability_guard
+        )
         key = name.lower()
         self._inferences[key] = inference
         if set_default or self._inference is None:
@@ -154,6 +165,9 @@ class DecisionOrchestrator(DecisionProvider):
             self._default_model_name = None
             self._inference = None
 
+    def create_inference(self, repository: ModelRepository) -> DecisionModelInference:
+        return DecisionModelInference(repository, capability_guard=self._capability_guard)
+
     def load_repository_inference(
         self,
         repository: ModelRepository,
@@ -166,6 +180,7 @@ class DecisionOrchestrator(DecisionProvider):
     ) -> tuple[str, ModelQualityReport | None]:
         """Ładuje model z repozytorium respektując raporty jakości."""
 
+        inference = self.create_inference(repository)
         quality_root = quality_history if quality_history is not None else DEFAULT_QUALITY_DIR
         report = load_latest_quality_report(model_name, history_root=quality_root)
 
@@ -185,7 +200,6 @@ class DecisionOrchestrator(DecisionProvider):
                 )
                 reference = baseline
 
-        inference = DecisionModelInference(repository)
         inference.model_label = model_name
         inference.load_weights(reference)
         self.attach_named_inference(
@@ -341,7 +355,10 @@ class DecisionOrchestrator(DecisionProvider):
         candidates: Sequence[DecisionCandidate],
         contexts: Mapping[str, DecisionContext],
     ) -> Sequence[DecisionEvaluation]:
-        return self._evaluation_service.evaluate_candidates(candidates, contexts)
+        evaluations: Sequence[DecisionEvaluation] = self._evaluation_service.evaluate_candidates(
+            candidates, contexts
+        )
+        return evaluations
 
     # ---------------------------------------- DecisionProvider interface --
     def score_with_model(
@@ -403,7 +420,8 @@ class DecisionOrchestrator(DecisionProvider):
         raise TypeError("Nieobsługiwany typ snapshotu ryzyka")
 
     def _resolve_cost(self, candidate: DecisionCandidate) -> tuple[float | None, bool]:
-        return self._cost_resolver.resolve_cost(candidate)
+        cost: tuple[float | None, bool] = self._cost_resolver.resolve_cost(candidate)
+        return cost
 
     def _resolve_regime(self, candidate: DecisionCandidate) -> MarketRegime:
         metadata = candidate.metadata or {}

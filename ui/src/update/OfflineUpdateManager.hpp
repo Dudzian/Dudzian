@@ -29,11 +29,14 @@ public:
     void setLicenseController(LicenseActivationController* controller);
     void setFingerprintOverride(const QString& fingerprint);
     void setTpmEvidencePath(const QString& path);
+    void setTrustedUpdateBackend(const QString& python, const QString& keyFile);
 
     Q_INVOKABLE bool refresh();
-    Q_INVOKABLE bool applyUpdate(const QString& packageId);
+    Q_INVOKABLE bool applyUpdate(const QString& packageId, const QString& version = QString());
     Q_INVOKABLE bool rollbackUpdate(const QString& packageId);
-    Q_INVOKABLE bool applyDifferentialPatch(const QString& baseId, const QString& patchId);
+    Q_INVOKABLE bool applyDifferentialPatch(const QString& baseId, const QString& patchId,
+                                            const QString& baseVersion = QString(),
+                                            const QString& patchVersion = QString());
     Q_INVOKABLE QVariantMap describeUpdate(const QString& packageId) const;
 
 signals:
@@ -50,7 +53,6 @@ private:
         QString id;
         QString version;
         QString fingerprint;
-        QString signature;
         QString path;
         bool differential = false;
         QString baseId;
@@ -58,30 +60,22 @@ private:
     };
 
     void setBusy(bool busy);
-    bool verifyPackageSignature(const UpdatePackage& pkg, QString* message) const;
-    bool verifyFingerprint(const UpdatePackage& pkg, QString* message) const;
+    bool failOperation(const QString& packageId, const QString& message);
+    bool installPackage(const UpdatePackage& package, const QString& baseId = {},
+                        const QString& baseVersion = {});
+    bool runPublication(const QString& operation, const QString& packageId, QStringList arguments);
+    QString deviceFingerprint() const;
     bool loadState();
-    bool persistState() const;
     QList<UpdatePackage> loadPackages(QString* errorMessage) const;
-    bool applyPackage(const UpdatePackage& pkg);
-    bool copyPackagePayload(const UpdatePackage& pkg, QString* errorMessage);
-    bool applyDifferential(const UpdatePackage& basePkg, const UpdatePackage& patchPkg);
-    QString storedPayloadPath(const UpdatePackage& pkg) const;
-    QString storedArchivePath(const UpdatePackage& pkg) const;
-    QString packagePayloadPath(const UpdatePackage& pkg) const;
-    bool ensureEmptyDirectory(const QString& path, QString* errorMessage) const;
-    bool extractArchive(const QString& archivePath, const QString& targetDir, QString* errorMessage) const;
-    bool createArchive(const QString& sourceDir, const QString& archivePath, QString* errorMessage) const;
-    bool overlayDirectory(const QString& sourceDir, const QString& targetDir, QString* errorMessage) const;
-    bool removePaths(const QStringList& relativePaths, const QString& rootDir, QString* errorMessage) const;
-    QStringList installedIds() const;
-    UpdatePackage packageById(const QString& id) const;
+    UpdatePackage packageById(const QString& id, const QString& version = QString()) const;
 
     QString m_packagesDir;
     QString m_installDir;
     QString m_stateFile;
     QString m_fingerprintOverride;
     QString m_tpmEvidencePath;
+    QString m_updatePython;
+    QString m_updateKeyFile;
     QPointer<LicenseActivationController> m_licenseController;
 
     bool m_busy = false;

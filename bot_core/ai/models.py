@@ -27,6 +27,8 @@ import pandas as pd
 from .feature_engineering import FeatureDataset, FeatureVector
 
 if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
+
     from .training import ModelTrainer, SupportsInference
 
 
@@ -708,7 +710,7 @@ class ModelArtifact:
             backend=backend,
         )
 
-    def build_model(self) -> SupportsInference:
+    def build_model(self, *, capability_guard: CapabilityGuardInput = ...) -> SupportsInference:
         from .training import SimpleGradientBoostingModel
         from .training import get_external_model_adapter
 
@@ -736,7 +738,7 @@ class ModelArtifact:
             model = TemporalDifferencePolicy.from_state(self.feature_names, self.model_state)
             return model
 
-        adapter = get_external_model_adapter(self.backend)
+        adapter = get_external_model_adapter(self.backend, capability_guard=capability_guard)
         return adapter.load(self.model_state, self.feature_names, self.metadata)
 
 
@@ -1088,7 +1090,10 @@ class AIModels:
         *,
         model_dir: str | Path | None = None,
         trainer: "ModelTrainer" | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
+        from bot_core.security.guards import resolve_capability_guard
+
         if input_size <= 0 or seq_len <= 0:
             raise ValueError("input_size and seq_len must be positive integers")
         self.input_size = int(input_size)
@@ -1096,6 +1101,7 @@ class AIModels:
         self.model_type = str(model_type or "gb").strip().lower()
         self._requested_type = self.model_type
         self.model_dir = Path(model_dir).expanduser().resolve() if model_dir else None
+        self._capability_guard = resolve_capability_guard(capability_guard)
         self._trainer: "ModelTrainer" = trainer or self._build_trainer(self.model_type)
         self._artifact: ModelArtifact | None = None
         self._inference_model: "SupportsInference" | None = None
@@ -1107,7 +1113,7 @@ class AIModels:
         from .training import ModelTrainer
 
         backend = self._resolve_backend(model_type)
-        return ModelTrainer(backend=backend)
+        return ModelTrainer(backend=backend, capability_guard=self._capability_guard)
 
     @staticmethod
     def _resolve_backend(model_type: str) -> str:
@@ -1194,7 +1200,9 @@ class AIModels:
         if self._artifact is None:
             raise RuntimeError("Model has not been trained yet")
         if self._inference_model is None:
-            self._inference_model = self._artifact.build_model()
+            self._inference_model = self._artifact.build_model(
+                capability_guard=self._capability_guard
+            )
         return self._inference_model
 
     def _vectorize_samples(
@@ -1254,7 +1262,7 @@ class AIModels:
         artifact = self._trainer.train(dataset)
         self._artifact = artifact
         self._feature_template = tuple(artifact.feature_names) or self._feature_template
-        self._inference_model = artifact.build_model()
+        self._inference_model = artifact.build_model(capability_guard=self._capability_guard)
         if model_out:
             self.save_model(model_out)
         return artifact
@@ -1327,7 +1335,12 @@ class AIModels:
         )
 
     @classmethod
-    def load_model(cls, path: str | Path) -> "AIModels":
+    def load_model(
+        cls,
+        path: str | Path,
+        *,
+        capability_guard: CapabilityGuardInput = ...,
+    ) -> "AIModels":
         source = Path(path)
         if not source.exists():
             raise FileNotFoundError(f"Model file {source} does not exist")
@@ -1342,10 +1355,17 @@ class AIModels:
         input_size = int(payload.get("input_size", len(artifact.feature_names) or 1))
         seq_len = int(payload.get("seq_len", 1))
         model_type = str(payload.get("model_type", artifact.backend or "gb"))
-        instance = cls(input_size=input_size, seq_len=seq_len, model_type=model_type)
+        instance = cls(
+            input_size=input_size,
+            seq_len=seq_len,
+            model_type=model_type,
+            capability_guard=capability_guard,
+        )
         instance._artifact = artifact
         instance._feature_template = tuple(artifact.feature_names)
-        instance._inference_model = artifact.build_model()
+        instance._inference_model = artifact.build_model(
+            capability_guard=instance._capability_guard
+        )
         return instance
 
 

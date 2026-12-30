@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
-from bot_core.optimization import OptimizationScheduler, StrategyOptimizer
+import pytest
+
+from bot_core.optimization import OptimizationScheduler, OptimizationTaskQueue, StrategyOptimizer
 from bot_core.config.models import (
     RuntimeOptimizationSettings,
     StrategyDefinitionConfig,
@@ -16,19 +22,49 @@ from bot_core.strategies.catalog import (
     StrategyEngineSpec,
 )
 from bot_core.runtime.pipeline import _configure_optimization_scheduler
+from bot_core.security.capabilities import build_capabilities_from_payload
+from bot_core.security.guards import CapabilityGuard
+
+
+class StubFeed:
+    def load_history(self, strategy_name: str, bars: int) -> tuple[MarketSnapshot, ...]:
+        snapshot = MarketSnapshot(
+            symbol="TEST/USDT",
+            timestamp=0,
+            open=1.0,
+            high=1.0,
+            low=1.0,
+            close=1.0,
+            volume=0.0,
+        )
+        return tuple(snapshot for _ in range(max(1, bars)))
+
+    def fetch_latest(self, strategy_name: str) -> tuple[MarketSnapshot, ...]:
+        return self.load_history(strategy_name, 1)
+
+
+class StubRuntime:
+    def __init__(self) -> None:
+        self.data_feed = StubFeed()
+        self.optimization_scheduler: OptimizationScheduler | None = None
+        self.optimization_queue: OptimizationTaskQueue | None = None
 
 
 class DummyEngine(StrategyEngine):
-    def __init__(self, *, parameters: dict[str, float], metadata: dict[str, object]) -> None:
+    def __init__(
+        self, *, parameters: Mapping[str, object], metadata: Mapping[str, object] | None
+    ) -> None:
         self.parameters = parameters
         self.metadata = metadata
         self.history: list[MarketSnapshot] = []
 
-    def warm_up(self, history: tuple[MarketSnapshot, ...] | list[MarketSnapshot]) -> None:
+    def warm_up(self, history: Sequence[MarketSnapshot]) -> None:
         self.history = list(history)
 
     def on_data(self, snapshot: MarketSnapshot) -> tuple[StrategySignal, ...]:
-        confidence = float(self.parameters.get("alpha", 0.0))
+        alpha = self.parameters.get("alpha", 0.0)
+        assert isinstance(alpha, (int, float))
+        confidence = float(alpha)
         return (StrategySignal(symbol=snapshot.symbol, side="BUY", confidence=confidence),)
 
 
@@ -36,7 +72,7 @@ def _build_catalog() -> tuple[StrategyCatalog, StrategyDefinition]:
     catalog = StrategyCatalog()
 
     def _factory(
-        *, name: str, parameters: dict[str, float], metadata: dict[str, object]
+        *, name: str, parameters: Mapping[str, object], metadata: Mapping[str, object] | None = None
     ) -> StrategyEngine:
         return DummyEngine(parameters=parameters, metadata=metadata)
 
@@ -82,7 +118,32 @@ def test_grid_search_returns_best_candidate() -> None:
     assert len(report.trials) >= 4
 
 
-def test_bayesian_optimizer_improves_score() -> None:
+def test_optimizer_uses_context_policy_for_each_trial(monkeypatch):
+    catalog, definition = _build_catalog()
+    catalog.register(replace(catalog.get("dummy"), capability="fixture_strategy"))
+    permit = CapabilityGuard(
+        build_capabilities_from_payload(
+            {"strategies": {"fixture_strategy": True}}, effective_date=date.today()
+        )
+    )
+    deny = CapabilityGuard(build_capabilities_from_payload({}, effective_date=date.today()))
+    monkeypatch.setattr("bot_core.security.guards._GLOBAL_GUARD", deny)
+    optimizer = StrategyOptimizer(catalog, capability_guard=permit)
+    report = optimizer.optimize(
+        base_definition=definition,
+        algorithm="grid",
+        objective="utility",
+        goal="maximize",
+        search_grid={"alpha": [1.0, 2.0]},
+        search_bounds={},
+        max_trials=2,
+        evaluator=lambda _, parameters: parameters["alpha"],
+    )
+    assert [trial.score for trial in report.trials] == [1.0, 2.0]
+
+
+def test_bayesian_optimizer_improves_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bot_core.optimization.optimizer.optuna", None)
     catalog, definition = _build_catalog()
     optimizer = StrategyOptimizer(catalog)
 
@@ -103,6 +164,45 @@ def test_bayesian_optimizer_improves_score() -> None:
     )
 
     assert abs(report.best.parameters["alpha"] - 1.0) < 0.6
+
+
+def test_bayesian_optimizer_uses_public_trial_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    suggestions: list[tuple[str, object]] = []
+    trial_values = iter((1.5, 2.0))
+
+    class Trial:
+        def suggest_float(
+            self, name: str, low: float, high: float, *, step: float | None = None
+        ) -> float:
+            suggestions.append((name, (low, high, step)))
+            return next(trial_values)
+
+        def suggest_categorical(self, name: str, choices: Sequence[object]) -> object:
+            suggestions.append((name, tuple(choices)))
+            return choices[0]
+
+    def create_study(*, direction: str) -> SimpleNamespace:
+        assert direction == "maximize"
+        return SimpleNamespace(ask=Trial)
+
+    monkeypatch.setattr(
+        "bot_core.optimization.optimizer.optuna", SimpleNamespace(create_study=create_study)
+    )
+    catalog, definition = _build_catalog()
+    report = StrategyOptimizer(catalog).optimize(
+        base_definition=definition,
+        algorithm="bayesian",
+        objective="utility",
+        goal="maximize",
+        search_grid={"mode": ("one", "two")},
+        search_bounds={"alpha": (0.0, 4.0, 0.5)},
+        max_trials=2,
+        evaluator=lambda _, parameters: parameters["alpha"],
+    )
+
+    assert suggestions == [("alpha", (0.0, 4.0, 0.5)), ("mode", ("one", "two"))] * 2
+    assert report.best.parameters["alpha"] == 2.0
+    assert report.best.parameters["mode"] == "one"
 
 
 def test_scheduler_runs_task_and_exports_reports(tmp_path: Path) -> None:
@@ -165,24 +265,6 @@ def test_pipeline_configures_optimization_scheduler(tmp_path: Path) -> None:
         ),
     )
 
-    class StubFeed:
-        def load_history(self, strategy_name: str, bars: int) -> tuple[MarketSnapshot, ...]:
-            snapshot = MarketSnapshot(
-                symbol="TEST/USDT",
-                timestamp=0,
-                open=1.0,
-                high=1.0,
-                low=1.0,
-                close=1.0,
-                volume=0.0,
-            )
-            return tuple(snapshot for _ in range(max(1, bars)))
-
-    class StubRuntime:
-        def __init__(self) -> None:
-            self.data_feed = StubFeed()
-            self.optimization_scheduler = None
-
     runtime = StubRuntime()
     scheduler = _configure_optimization_scheduler(
         runtime,
@@ -192,8 +274,9 @@ def test_pipeline_configures_optimization_scheduler(tmp_path: Path) -> None:
     )
 
     assert scheduler is not None
-    reports = runtime.optimization_scheduler.trigger()
-    runtime.optimization_scheduler.stop()
+    assert runtime.optimization_scheduler is scheduler
+    reports = scheduler.trigger()
+    scheduler.stop()
     assert reports
 
 
@@ -226,27 +309,8 @@ def test_scheduler_uses_queue_and_quality_baseline(tmp_path: Path) -> None:
     class StubRepo:
         def get_quality_report(
             self, version: str
-        ) -> dict[str, float]:  # pragma: no cover - prosty stub
+        ) -> dict[str, str | float]:  # pragma: no cover - prosty stub
             return {"version": version, "score": 0.42}
-
-    class StubFeed:
-        def load_history(self, strategy_name: str, bars: int) -> tuple[MarketSnapshot, ...]:
-            snapshot = MarketSnapshot(
-                symbol="TEST/USDT",
-                timestamp=0,
-                open=1.0,
-                high=1.0,
-                low=1.0,
-                close=1.0,
-                volume=0.0,
-            )
-            return tuple(snapshot for _ in range(max(1, bars)))
-
-    class StubRuntime:
-        def __init__(self) -> None:
-            self.data_feed = StubFeed()
-            self.optimization_scheduler = None
-            self.optimization_queue = None
 
     runtime = StubRuntime()
     scheduler = _configure_optimization_scheduler(
@@ -258,8 +322,9 @@ def test_scheduler_uses_queue_and_quality_baseline(tmp_path: Path) -> None:
     )
 
     assert scheduler is not None
-    reports = runtime.optimization_scheduler.trigger()
-    runtime.optimization_scheduler.stop()
+    assert runtime.optimization_scheduler is scheduler
+    reports = scheduler.trigger()
+    scheduler.stop()
     assert runtime.optimization_queue is not None
     runtime.optimization_queue.shutdown()
     assert reports

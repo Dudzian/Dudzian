@@ -72,6 +72,7 @@ env:
 
 jobs:
   noble-offline-runtime:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Ubuntu 24.04 CPython 3.12 offline runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 20

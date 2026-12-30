@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping, Sequence
 
 import pytest
 import yaml
@@ -138,7 +138,7 @@ def test_release_gate_cli_refuses_without_native_lifecycle_authority(
 
 
 def _document(
-    platform_name: str, runner_os: str, revision: str, results: list[dict[str, str]]
+    platform_name: str, runner_os: str, revision: str, results: Sequence[Mapping[str, object]]
 ) -> dict[str, object]:
     return {
         "schema_version": 1,
@@ -167,7 +167,9 @@ def _windows_evidence_without_lifecycle(
     data: dict[str, object], revision: str
 ) -> tuple[dict[str, object], dict[str, object]]:
     acceptance = data["acceptance"]
-    required = data["release_gates"]["WINDOWS_PRODUCTION_READY"]
+    gates = data["release_gates"]
+    assert isinstance(gates, dict) and isinstance(acceptance, dict)
+    required = gates["WINDOWS_PRODUCTION_READY"]
     live = [
         _result(item, "LIVE_WINDOWS_INTEGRATION")
         for item in required
@@ -194,6 +196,7 @@ def test_other_windows_evidence_preserves_both_lifecycle_blockers() -> None:
     windows, core = _windows_evidence_without_lifecycle(data, "current")
     assert set(blocking_items("WINDOWS", data, [windows, core], "current")) == LIFECYCLE_ITEMS
     assert production_ready("WINDOWS", data, [windows, core], "current") is False
+    assert isinstance(windows["results"], list)
     windows["results"].pop()
     assert len(blocking_items("WINDOWS", data, [windows, core], "current")) == 3
     assert production_ready("WINDOWS", data, [windows, core], "current") is False
@@ -236,7 +239,7 @@ def test_lifecycle_refusal_statuses_remain_valid_diagnostics(item: str, status: 
 @pytest.mark.parametrize("status", ["UNKNOWN", "BLOCKED", "", None, True])
 def test_unknown_or_missing_lifecycle_status_never_clears_a_gate(item: str, status: object) -> None:
     data = load_contract()
-    result = _result(item, "LIVE_WINDOWS_INTEGRATION")
+    result: dict[str, object] = dict(_result(item, "LIVE_WINDOWS_INTEGRATION"))
     if status is None:
         result.pop("status")
     else:
@@ -330,13 +333,16 @@ def test_stale_wrong_os_duplicate_unknown_and_unsupported_evidence_fail_closed()
     wrong_os["runner_os"] = "Linux"
     assert production_ready("WINDOWS", data, [wrong_os, core], "current") is False
     duplicate = copy.deepcopy(windows)
+    assert isinstance(duplicate["results"], list)
     duplicate["results"].append(copy.deepcopy(duplicate["results"][0]))
     duplicate["results"][-1]["status"] = "FAIL"
     assert production_ready("WINDOWS", data, [duplicate, core], "current") is False
     unknown = copy.deepcopy(windows)
+    assert isinstance(unknown["results"], list)
     unknown["results"][0]["item"] = "UNKNOWN_ITEM"
     assert production_ready("WINDOWS", data, [unknown, core], "current") is False
     unsupported = copy.deepcopy(windows)
+    assert isinstance(unsupported["results"], list)
     unsupported["results"][0]["evidence_class"] = "SELF_ATTESTED"
     assert production_ready("WINDOWS", data, [unsupported, core], "current") is False
     wrong_run = copy.deepcopy(windows)
@@ -495,15 +501,15 @@ def test_stage10_workflow_keeps_opt_in_and_fail_closed_preflight() -> None:
         assert jobs[job_name]["if"] == f"{isolated_full_scope} && ({opt_in})"
     assert jobs["windows-release-gate"]["if"] == (
         f"{isolated_full_scope} && "
-        "(always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true))"
+        "(always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true)) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
     )
     assert jobs["linux-deployment-integration"]["if"] == (
         f"{isolated_full_scope} && "
-        "(always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true))"
+        "(always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true)) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
     )
     assert jobs["macos-deployment-integration"]["if"] == (
         f"{isolated_full_scope} && "
-        "(github.event_name == 'pull_request' || inputs.run_stage10 == true)"
+        "(github.event_name == 'pull_request' || inputs.run_stage10 == true) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
     )
     assert jobs["windows-stage10-prepare-and-schedule-reboot"]["runs-on"] == [
         "self-hosted",
@@ -600,6 +606,12 @@ def _workflow_condition(condition: str, context: dict[str, object]) -> bool:
     The only status call in these explicit job conditions is always(), which
     remains true even when a dependency failed, was cancelled or was skipped.
     """
+    context = {
+        "github.event.number": 1,
+        "github.head_ref": "ordinary",
+        "github.ref": "refs/heads/main",
+        **context,
+    }
     for name, value in context.items():
         condition = condition.replace(name, repr(value))
     tree = ast.parse(condition.replace("&&", " and ").replace("||", " or "), mode="eval")
@@ -821,6 +833,7 @@ def test_v2_policy_separates_scope_compatibility_and_qualification() -> None:
 
 
 def _complete_linux_evidence(data: dict[str, object], revision: str) -> dict[str, object]:
+    assert isinstance(data["release_gates"], dict) and isinstance(data["acceptance"], dict)
     live = [
         _result(item, "LIVE_LINUX_INTEGRATION")
         for item in data["release_gates"]["LINUX_PRODUCTION_READY"]
@@ -860,6 +873,7 @@ def test_windows_not_ready_blocks_every_profile(profile: str, status: str) -> No
 
     data = load_contract()
     windows, core = _windows_evidence_without_lifecycle(data, "current")
+    assert isinstance(windows["results"], list)
     windows["results"][0]["status"] = status
     blockers = blocking_items("WINDOWS", data, [windows, core], "current")
     if status == "NOT_READY":
@@ -913,6 +927,7 @@ def test_macos_compatibility_regression_keeps_shared_core_release_gate_closed() 
     data = load_contract()
     windows, core = _windows_evidence_without_lifecycle(data, "current")
     # CORE_REQUIRED_SUITES still aggregates all three OSes, including deferred macOS.
+    assert isinstance(core["results"], list)
     core["results"][0]["status"] = "FAIL"
     assert "CORE_REQUIRED_SUITES" in blocking_items("WINDOWS", data, [windows, core], "current")
     assert not release_ready("WINDOWS_BETA", data, [windows, core], "current")

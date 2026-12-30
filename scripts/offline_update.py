@@ -14,11 +14,15 @@ from core.update.installer import (
     install_release_archive,
     verify_release_archive,
 )
-from scripts._cli_common import parse_signing_key
+from scripts._offline_update_cli import (
+    OfflineUpdateParser,
+    add_release_key_options,
+    read_release_key,
+)
 
 
 def _cmd_prepare(args: argparse.Namespace) -> None:
-    key_id, key = parse_signing_key(args.signing_key)
+    key_id, key = read_release_key(args)
     archive_path = Path(args.output)
     result_path = create_release_archive(
         version=args.version,
@@ -38,29 +42,30 @@ def _cmd_prepare(args: argparse.Namespace) -> None:
 
 
 def _cmd_verify(args: argparse.Namespace) -> None:
-    _, key = parse_signing_key(args.signing_key)
+    _, key = read_release_key(args)
     manifest = verify_release_archive(Path(args.archive), signing_key=key)
+    if key is None:
+        print("Sprawdzono inwentarz i sumy. Autentyczność niezweryfikowana.", file=sys.stderr)
     json.dump(manifest, fp=sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
     sys.stdout.write("\n")
 
 
 def _cmd_install(args: argparse.Namespace) -> None:
-    _, key = parse_signing_key(args.signing_key)
-    if args.require_signature and key is None:
-        raise SystemExit("--require-signature wymaga podania --signing-key")
+    _, key = read_release_key(args)
     result = install_release_archive(
         Path(args.archive),
         signing_key=key,
         models_target=Path(args.models_dir) if args.models_dir else None,
         strategies_target=Path(args.strategies_dir) if args.strategies_dir else None,
         backup_dir=Path(args.backup_dir) if args.backup_dir else None,
+        previous_release=args.previous_release,
     )
     json.dump(result, fp=sys.stdout, ensure_ascii=False, indent=2, sort_keys=True)
     sys.stdout.write("\n")
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = OfflineUpdateParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     prepare = subparsers.add_parser("prepare-release", help="Zbuduj paczkę offline")
@@ -68,13 +73,13 @@ def _build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--output", required=True, help="Ścieżka docelowa archiwum (tar.gz)")
     prepare.add_argument("--models-dir", default="data/models", help="Źródło modeli")
     prepare.add_argument("--strategies-dir", default="data/strategies", help="Źródło strategii")
-    prepare.add_argument("--signing-key", help="Klucz HMAC (KEY_ID=SECRET) do podpisania manifestu")
+    add_release_key_options(prepare)
 
     verify = subparsers.add_parser(
         "verify-release", help="Zweryfikuj podpis i sumy kontrolne paczki"
     )
     verify.add_argument("--archive", required=True, help="Ścieżka do archiwum tar.gz")
-    verify.add_argument("--signing-key", help="Klucz HMAC (KEY_ID=SECRET) do weryfikacji manifestu")
+    add_release_key_options(verify)
 
     install = subparsers.add_parser("install-release", help="Zainstaluj paczkę offline")
     install.add_argument("--archive", required=True, help="Ścieżka do archiwum tar.gz")
@@ -88,12 +93,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Katalog na kopie zapasowe aktualnych modeli/strategii",
     )
     install.add_argument(
-        "--signing-key", help="Klucz HMAC (KEY_ID=SECRET) do weryfikacji manifestu"
+        "--previous-release",
+        type=Path,
+        help="Potwierdź, że to podpisane wydanie było wcześniej zainstalowane we wskazanych celach",
     )
+    add_release_key_options(install, required=True)
     install.add_argument(
         "--require-signature",
         action="store_true",
-        help="Wymagaj poprawnego podpisu manifestu przed instalacją",
+        help="Opcja zgodności; poprawny podpis jest zawsze wymagany",
     )
 
     return parser

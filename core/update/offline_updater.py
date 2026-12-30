@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import tarfile
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +11,15 @@ from pathlib import Path
 from typing import Mapping, MutableMapping, Sequence
 
 from bot_core.security.signing import verify_hmac_signature
+from .archive_boundary import (
+    ArchiveBoundaryError,
+    extract_update_archive,
+    portable_path,
+    portable_segment,
+    require_inventory,
+)
+
+from .publication import PublicationError, stage_directories
 
 
 class OfflinePackageError(RuntimeError):
@@ -65,15 +73,15 @@ def _extract_package(package_path: Path) -> Path:
         raise OfflinePackageError(f"Pakiet {package_path} nie istnieje")
 
     staging_dir = Path(tempfile.mkdtemp(prefix="offline_package_"))
+    completed = False
     try:
-        with tarfile.open(package_path, mode="r:gz") as archive:
-            archive.extractall(staging_dir)
-    except (FileNotFoundError, tarfile.TarError) as exc:  # pragma: no cover - defensywne
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        extract_update_archive(package_path, staging_dir)
+        completed = True
+    except Exception as exc:
         raise OfflinePackageError(f"Nie można rozpakować pakietu {package_path}: {exc}") from exc
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+    finally:
+        if not completed:
+            shutil.rmtree(staging_dir, ignore_errors=True)
     return staging_dir
 
 
@@ -113,12 +121,17 @@ def _normalise_artifacts(entries: Sequence[Mapping[str, object]]) -> list[Offlin
         hash_value = entry.get("sha256")
         if not isinstance(path_value, str) or path_value.strip() == "":
             raise OfflinePackageError("Artefakt musi zawierać relatywną ścieżkę 'path'")
-        candidate = Path(path_value)
-        if candidate.is_absolute() or ".." in candidate.parts:
-            raise OfflinePackageError(f"Artefakt {path_value} posiada niedozwoloną ścieżkę")
-        if not isinstance(size_value, int) or size_value < 0:
+        try:
+            portable_path(path_value)
+        except ArchiveBoundaryError as exc:
+            raise OfflinePackageError("Artefakt posiada niedozwoloną ścieżkę") from exc
+        if type(size_value) is not int or size_value < 0:
             raise OfflinePackageError(f"Artefakt {path_value} posiada niepoprawny rozmiar")
-        if not isinstance(hash_value, str) or len(hash_value) < 32:
+        if (
+            not isinstance(hash_value, str)
+            or len(hash_value) != 64
+            or any(char not in "0123456789abcdefABCDEF" for char in hash_value)
+        ):
             raise OfflinePackageError(f"Artefakt {path_value} posiada niepoprawny hash SHA-256")
         artifacts.append(
             OfflinePackageArtifact(path=path_value, size=size_value, sha256=hash_value.lower())
@@ -133,6 +146,14 @@ def _normalise_manifest(payload: Mapping[str, object]) -> OfflinePackageManifest
         raise OfflinePackageError("Manifest pakietu musi zawierać pole 'id'")
     if not isinstance(version, str) or version.strip() == "":
         raise OfflinePackageError("Manifest pakietu musi zawierać pole 'version'")
+
+    try:
+        portable_segment(package_id)
+        portable_segment(version)
+    except ArchiveBoundaryError as exc:
+        raise OfflinePackageError(
+            "Identyfikator i wersja pakietu muszą być pojedynczymi segmentami ścieżki"
+        ) from exc
 
     fingerprint = payload.get("fingerprint")
     if fingerprint is not None and not isinstance(fingerprint, str):
@@ -152,7 +173,7 @@ def _normalise_manifest(payload: Mapping[str, object]) -> OfflinePackageManifest
         raise OfflinePackageError("Pole 'metadata' musi być mapą")
 
     artifacts_raw = payload.get("artifacts")
-    if not isinstance(artifacts_raw, Sequence):
+    if not isinstance(artifacts_raw, list):
         raise OfflinePackageError("Manifest musi zawierać listę 'artifacts'")
 
     artifacts = _normalise_artifacts(artifacts_raw)
@@ -213,16 +234,16 @@ def verify_offline_package(
     """
 
     staging_dir = _extract_package(package_path)
+    completed = False
     try:
         manifest_payload = _load_manifest(staging_dir)
         signature_payload = _load_signature(staging_dir)
         manifest = _normalise_manifest(manifest_payload)
 
-        if (
-            expected_fingerprint
-            and manifest.fingerprint
-            and manifest.fingerprint != expected_fingerprint
-        ):
+        expected = expected_fingerprint.strip() if expected_fingerprint is not None else ""
+        if expected and manifest.fingerprint is None:
+            raise OfflinePackageError("Pakiet nie deklaruje wymaganego fingerprintu urządzenia")
+        if expected and manifest.fingerprint != expected:
             raise OfflinePackageError(
                 "Pakiet został przygotowany dla innego fingerprintu urządzenia"
             )
@@ -232,14 +253,24 @@ def verify_offline_package(
                 raise OfflinePackageError(
                     "Pakiet nie zawiera pliku manifest.sig wymaganego do weryfikacji"
                 )
-            if not verify_hmac_signature(manifest.raw, signature_payload, key=hmac_key):
+            value = signature_payload.get("value")
+            if (
+                not isinstance(value, str)
+                or not value.isascii()
+                or not verify_hmac_signature(manifest.raw, signature_payload, key=hmac_key)
+            ):
                 raise OfflinePackageError("Podpis kryptograficzny pakietu jest niepoprawny")
 
+        try:
+            require_inventory(staging_dir, [artifact.path for artifact in manifest.artifacts])
+        except ArchiveBoundaryError as exc:
+            raise OfflinePackageError("Inwentarz pakietu nie zgadza się z manifestem") from exc
         artifacts = _verify_artifacts(manifest, staging_dir)
+        completed = True
         return manifest, signature_payload, staging_dir, artifacts
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+    finally:
+        if not completed:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _signature_string(
@@ -280,79 +311,52 @@ def import_offline_package(
         hmac_key=hmac_key,
     )
 
-    transaction_dir: Path | None = None
-    preserve_transaction = False
+    target = Path(destination_dir).expanduser() / f"{manifest.package_id}-{manifest.version}"
     try:
-        destination_dir = Path(destination_dir).expanduser()
-        destination_dir.mkdir(parents=True, exist_ok=True)
-        target = destination_dir / f"{manifest.package_id}-{manifest.version}"
-        # Prepare on the destination filesystem before changing any visible package.
-        transaction_dir = Path(tempfile.mkdtemp(prefix=".offline-import-", dir=destination_dir))
-        prepared = transaction_dir / "prepared"
-        prepared.mkdir()
-        previous = transaction_dir / "previous"
+        with stage_directories(
+            [target], protected=[package_path, staging_dir], prefix=".offline-import-"
+        ) as publication:
+            prepared = publication.directories[0].prepared
+            prepared.mkdir()
 
-        manifest_to_write: MutableMapping[str, object] = dict(manifest.raw)
-        manifest_to_write["signature"] = _signature_string(manifest, signature_payload, artifacts)
-        if manifest_to_write.get("created_at") is None:
-            manifest_to_write["created_at"] = (
-                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            manifest_to_write: MutableMapping[str, object] = dict(manifest.raw)
+            manifest_to_write["signature"] = _signature_string(
+                manifest, signature_payload, artifacts
             )
+            if manifest_to_write.get("created_at") is None:
+                manifest_to_write["created_at"] = (
+                    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
 
-        manifest_path = prepared / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest_to_write, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
-        if signature_payload is not None:
-            (prepared / "manifest.sig").write_text(
-                json.dumps(signature_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            (prepared / "manifest.json").write_text(
+                json.dumps(manifest_to_write, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+            if signature_payload is not None:
+                (prepared / "manifest.sig").write_text(
+                    json.dumps(signature_payload, ensure_ascii=False, indent=2, sort_keys=True)
+                    + "\n",
+                    encoding="utf-8",
+                )
 
-        copied: dict[str, Path] = {}
-        for artifact, source_path in artifacts.items():
-            destination_path = prepared / artifact
-            destination_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, destination_path)
-            copied[artifact] = target / artifact
+            copied: dict[str, Path] = {}
+            for artifact, source_path in artifacts.items():
+                destination_path = prepared / artifact
+                destination_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source_path, destination_path)
+                copied[artifact] = target / artifact
 
-        try:
-            if target.exists() or target.is_symlink():
-                target.rename(previous)
-            prepared.rename(target)
-        except BaseException as failure:
-            if previous.exists() or previous.is_symlink():
-                try:
-                    # An interrupt may arrive just after publication has completed.
-                    if not prepared.exists() and (target.exists() or target.is_symlink()):
-                        target.rename(prepared)
-                    previous.rename(target)
-                except BaseException as restore_failure:
-                    # Keep the last verified package available for operator recovery.
-                    preserve_transaction = True
-                    message = (
-                        f"Nie można przywrócić poprzedniego pakietu; zachowano kopię: {previous}"
-                    )
-                    if not isinstance(failure, Exception):
-                        failure.add_note(message)
-                        raise failure from restore_failure
-                    if not isinstance(restore_failure, Exception):
-                        restore_failure.add_note(message)
-                        raise
-                    raise OfflinePackageError(message) from restore_failure
-            raise
-
-        return ImportedOfflinePackage(
-            manifest=manifest,
-            target_directory=target,
-            artifacts=copied,
-            signature=signature_payload,
-        )
+            result = ImportedOfflinePackage(
+                manifest=manifest,
+                target_directory=target,
+                artifacts=copied,
+                signature=signature_payload,
+            )
+            publication.publish()
+            return result
+    except PublicationError as exc:
+        raise OfflinePackageError(str(exc)) from exc
     finally:
-        if transaction_dir is not None and not preserve_transaction:
-            shutil.rmtree(transaction_dir, ignore_errors=True)
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 

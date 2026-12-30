@@ -115,6 +115,12 @@ class GaugeMetric(Metric):
         with self._lock:
             self._values[key] = float(value)
 
+    def replace_samples(self, samples: Iterable[tuple[Mapping[str, str], float]]) -> None:
+        """Replace the complete set of samples for a snapshot-owned gauge."""
+        values = {_normalize_labels(labels): float(value) for labels, value in samples}
+        with self._lock:
+            self._values = values
+
     def inc(self, amount: float = 1.0, *, labels: Mapping[str, str] | None = None) -> None:
         key = _normalize_labels(labels)
         with self._lock:
@@ -418,14 +424,13 @@ def summarize_live_execution_metrics(
         if fill_state.count:
             summary["fill_ratio_sum"] = fill_state.sum
             summary["fill_ratio_count"] = fill_state.count
-            summary["fill_ratio_avg"] = fill_state.sum / fill_state.count
+            fill_average = fill_state.sum / fill_state.count
+            summary["fill_ratio_avg"] = fill_average
             summary["fill_ratio_p50"] = _quantile_from_histogram(fill_state, 0.5)
             summary["fill_ratio_p95"] = _quantile_from_histogram(fill_state, 0.95)
             summary["fill_ratio_min"] = fill_state.minimum
             summary["fill_ratio_max"] = fill_state.maximum
-            variance = (fill_state.sum_of_squares / fill_state.count) - (
-                summary["fill_ratio_avg"] ** 2
-            )
+            variance = (fill_state.sum_of_squares / fill_state.count) - fill_average**2
             if variance < 0:
                 variance = 0.0
             summary["fill_ratio_stddev"] = math.sqrt(variance)
@@ -439,15 +444,14 @@ def summarize_live_execution_metrics(
         if latency_state.count:
             summary["latency_count"] = latency_state.count
             summary["latency_sum"] = latency_state.sum
-            summary["latency_avg"] = latency_state.sum / latency_state.count
+            latency_average = latency_state.sum / latency_state.count
+            summary["latency_avg"] = latency_average
             summary["latency_p50"] = _quantile_from_histogram(latency_state, 0.5)
             summary["latency_p95"] = _quantile_from_histogram(latency_state, 0.95)
             summary["latency_p99"] = _quantile_from_histogram(latency_state, 0.99)
             summary["latency_min"] = latency_state.minimum
             summary["latency_max"] = latency_state.maximum
-            variance = (latency_state.sum_of_squares / latency_state.count) - (
-                summary["latency_avg"] ** 2
-            )
+            variance = (latency_state.sum_of_squares / latency_state.count) - latency_average**2
             if variance < 0:
                 variance = 0.0
             summary["latency_stddev"] = math.sqrt(variance)
@@ -472,27 +476,15 @@ def summarize_live_execution_metrics(
             "exception": "orders_attempts_exception",
         }
         attempts_total = 0.0
+        attempts_counts: dict[str, int] = {}
         for result, field in attempts_by_result.items():
             count = _counter_total(attempts_metric, extra={"result": result})
-            summary[field] = int(round(count))
+            attempts_counts[field] = summary[field] = int(round(count))
             attempts_total += count
         summary["orders_attempts_total"] = int(round(attempts_total))
         if attempts_total > 0:
-            summary["orders_attempts_success_rate"] = (
-                summary["orders_attempts_success"] / attempts_total
-            )
-            summary["orders_attempts_error_rate"] = (
-                summary["orders_attempts_error"] / attempts_total
-            )
-            summary["orders_attempts_api_error_rate"] = (
-                summary["orders_attempts_api_error"] / attempts_total
-            )
-            summary["orders_attempts_auth_error_rate"] = (
-                summary["orders_attempts_auth_error"] / attempts_total
-            )
-            summary["orders_attempts_exception_rate"] = (
-                summary["orders_attempts_exception"] / attempts_total
-            )
+            for field, count in attempts_counts.items():
+                summary[f"{field}_rate"] = count / attempts_total
 
     try:
         routed_metric = registry.get("live_orders_total")
@@ -505,32 +497,40 @@ def summarize_live_execution_metrics(
         success_metric = registry.get("live_orders_success_total")
     except KeyError:
         success_metric = None
-    if isinstance(success_metric, CounterMetric):
-        summary["orders_success_total"] = int(round(_counter_total(success_metric)))
+    successes = (
+        int(round(_counter_total(success_metric)))
+        if isinstance(success_metric, CounterMetric)
+        else 0
+    )
+    summary["orders_success_total"] = successes
 
     try:
         failed_metric = registry.get("live_orders_failed_total")
     except KeyError:
         failed_metric = None
-    if isinstance(failed_metric, CounterMetric):
-        summary["orders_failed_total"] = int(round(_counter_total(failed_metric)))
+    failures = (
+        int(round(_counter_total(failed_metric))) if isinstance(failed_metric, CounterMetric) else 0
+    )
+    summary["orders_failed_total"] = failures
 
     try:
         fallback_metric = registry.get("live_orders_fallback_total")
     except KeyError:
         fallback_metric = None
-    if isinstance(fallback_metric, CounterMetric):
-        summary["orders_fallback_total"] = int(round(_counter_total(fallback_metric)))
+    fallbacks = (
+        int(round(_counter_total(fallback_metric)))
+        if isinstance(fallback_metric, CounterMetric)
+        else 0
+    )
+    summary["orders_fallback_total"] = fallbacks
 
-    orders_total = summary["orders_success_total"] + summary["orders_failed_total"]
+    orders_total = successes + failures
     summary["orders_total"] = orders_total
     if orders_total > 0:
-        summary["orders_success_rate"] = summary["orders_success_total"] / orders_total
-        summary["orders_failure_rate"] = summary["orders_failed_total"] / orders_total
-    if summary["orders_success_total"] > 0:
-        summary["orders_fallback_rate"] = (
-            summary["orders_fallback_total"] / summary["orders_success_total"]
-        )
+        summary["orders_success_rate"] = successes / orders_total
+        summary["orders_failure_rate"] = failures / orders_total
+    if successes > 0:
+        summary["orders_fallback_rate"] = fallbacks / successes
 
     return summary
 

@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from scripts._desktop_update_cli import DesktopUpdateParser, read_hmac_key_stdin
 from scripts.build_desktop_installer import DEFAULT_REPORTS_DIR, build_bundle
 
 
@@ -47,17 +48,17 @@ def _resolve_iterable(values: Sequence[str]) -> Iterable[Path]:
             yield candidate
 
 
-def _build_installer(args: argparse.Namespace, output_root: Path) -> Path:
+def _build_installer(
+    args: argparse.Namespace, output_root: Path, *, signing_key: bytes | None = None
+) -> Path:
     installer_args = argparse.Namespace(
         build_dir=str(Path(args.ui_build).expanduser().resolve()),
         output=str(output_root),
         reports=str(Path(args.reports).expanduser()),
         updater_script=args.updater_script,
-        signing_key=args.signing_key,
         platform=args.platform,
     )
-    archive = build_bundle(installer_args)
-    return archive
+    return build_bundle(installer_args, signing_key=signing_key)
 
 
 def _list_relative(root: Path, bundle_root: Path) -> list[str]:
@@ -70,7 +71,7 @@ def _list_relative(root: Path, bundle_root: Path) -> list[str]:
     return sorted(entries)
 
 
-def build_offline_bundle(args: argparse.Namespace) -> Path:
+def build_offline_bundle(args: argparse.Namespace, *, signing_key: bytes | None = None) -> Path:
     output_root = Path(args.output).expanduser().resolve()
     installer_output = output_root / "installer"
     offline_root = output_root / "bundle"
@@ -78,7 +79,7 @@ def build_offline_bundle(args: argparse.Namespace) -> Path:
     installer_output.mkdir(parents=True, exist_ok=True)
     _ensure_clean_directory(offline_root)
 
-    archive = _build_installer(args, installer_output)
+    archive = _build_installer(args, installer_output, signing_key=signing_key)
     installer_archive = Path(archive)
     shutil.copy2(installer_archive, offline_root / installer_archive.name)
 
@@ -127,7 +128,7 @@ def build_offline_bundle(args: argparse.Namespace) -> Path:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build offline deployment bundle")
+    parser = DesktopUpdateParser(description="Build offline deployment bundle", allow_abbrev=False)
     parser.add_argument(
         "--ui-build", required=True, help="Ścieżka do katalogu zbudowanej aplikacji Qt (Release)"
     )
@@ -168,8 +169,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Ścieżka do skryptu updatera używanego przez PyInstaller",
     )
     parser.add_argument(
-        "--signing-key",
-        help="Sekretny klucz HMAC do podpisania updatera",
+        "--signing-key-stdin",
+        action="store_true",
+        help="Wczytaj klucz HMAC do podpisania updatera z przekierowanego stdin",
     )
     parser.add_argument(
         "--platform",
@@ -179,9 +181,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    signing_key = read_hmac_key_stdin() if args.signing_key_stdin else None
 
     try:
-        archive_path = build_offline_bundle(args)
+        archive_path = build_offline_bundle(args, signing_key=signing_key)
     except Exception as exc:  # pragma: no cover - raportowanie CLI
         raise SystemExit(str(exc)) from exc
 

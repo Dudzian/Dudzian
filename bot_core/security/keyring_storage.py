@@ -165,33 +165,17 @@ class KeyringSecretStorage(SecretStorage):
     # Rotacja klucza głównego
     # ------------------------------------------------------------------
     def rotate_master_key(self) -> None:
-        if getattr(self, "_custody_hwid", False):
-            raise SecretStorageError(
-                "Custody master rotation requires a reviewed controlled ceremony."
-            )
-        index = self._load_index()
-        stored_keys = list(index.get("keys", {}).keys())
-        old_master, hwid_digest = self._load_master_key()
-        new_master = os.urandom(self.MASTER_KEY_BYTES)
-        self._store_master_key(new_master, hwid_digest)
+        """Refuse rotation until a transactional native recovery ceremony exists.
 
-        for storage_key in stored_keys:
-            encrypted = self._keyring.get_password(self._service_name, storage_key)
-            if encrypted is None:
-                self._unregister_key(storage_key)
-                continue
-            plaintext = self._decrypt_value(
-                encrypted, storage_key=storage_key, master=old_master, hwid_digest=hwid_digest
-            )
-            rotated_value = self._encrypt_value(
-                plaintext, storage_key=storage_key, master=new_master, hwid_digest=hwid_digest
-            )
-            result = self._keyring.set_password(self._service_name, storage_key, rotated_value)
-            if result is not None:  # pragma: no cover - defensywne
-                raise SecretStorageError(
-                    f"Nie udało się zapisać sekretu '{storage_key}' podczas rotacji."
-                )
-            self._register_key(storage_key, hwid_digest)
+        Native credential backends do not provide a transaction spanning the
+        master, every encrypted value and the auxiliary index. Replacing either
+        side first can make the other side unreadable after a partial failure.
+        Refuse before reading or mutating any native credential or index.
+        """
+        raise SecretStorageError(
+            "Native master rotation requires a reviewed controlled ceremony; "
+            "transactional recovery is not implemented."
+        )
 
     # ------------------------------------------------------------------
     # Obsługa klucza głównego i indeksu

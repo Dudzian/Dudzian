@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
+import sys
 
 from scripts import package_update
 
@@ -22,6 +24,7 @@ def test_main_delegates_to_packaging_builder(monkeypatch, tmp_path: Path) -> Non
 
     monkeypatch.setattr(package_update, "build_offline_package", fake_build_offline_package)
 
+    monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"synthetic-package-key\n")))
     exit_code = package_update.main(
         [
             str(payload_dir),
@@ -35,8 +38,7 @@ def test_main_delegates_to_packaging_builder(monkeypatch, tmp_path: Path) -> Non
             "--metadata",
             "channel=stable",
             "build=ci",
-            "--signing-key",
-            "secret",
+            "--signing-key-stdin",
             "--signing-key-id",
             "k1",
         ]
@@ -51,6 +53,6 @@ def test_main_delegates_to_packaging_builder(monkeypatch, tmp_path: Path) -> Non
         "output_path": output_path,
         "fingerprint": "HW-123",
         "metadata": {"channel": "stable", "build": "ci"},
-        "signing_key": b"secret",
+        "signing_key": b"synthetic-package-key",
         "signing_key_id": "k1",
     }

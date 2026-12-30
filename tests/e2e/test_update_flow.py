@@ -80,7 +80,7 @@ def test_prepare_update_package(tmp_path: Path) -> None:
         version="1.1.0",
         platform="linux",
         runtime="desktop",
-        base_id="bot-suite-1.0.0",
+        base_id="bot-suite@1.0.0",
         signing_key="update=hex:31323334",
         metadata={"notes": "regression"},
     )
@@ -89,7 +89,9 @@ def test_prepare_update_package(tmp_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["version"] == "1.1.0"
     assert manifest["metadata"]["notes"] == "regression"
-    assert manifest["artifacts"], "Manifest powinien zawierać artefakty"
+    assert [
+        artifact["base_id"] for artifact in manifest["artifacts"] if artifact["type"] == "diff"
+    ] == ["bot-suite@1.0.0"]
 
     verification = verify_update_bundle(
         manifest_path=manifest_path,

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Callable
 from unittest.mock import MagicMock
 
+import pytest
+
 from bot_core.runtime.paths import DesktopAppPaths
 from bot_core.security.capabilities import build_capabilities_from_payload
 from bot_core.security.guards import CapabilityGuard
@@ -24,8 +26,8 @@ if "reporting" not in sys.modules:
         def export_to_pdf(self, *args: object, **kwargs: object) -> None:
             return None
 
-    reporting_stub.EnhancedReporting = _StubReporter
-    reporting_stub.TradeInfo = dict
+    setattr(reporting_stub, "EnhancedReporting", _StubReporter)
+    setattr(reporting_stub, "TradeInfo", dict)
     sys.modules["reporting"] = reporting_stub
 
 from bot_core.ui.trading.controller import TradingSessionController
@@ -89,7 +91,11 @@ def _build_state(
 
 
 def _make_controller(state: AppState) -> TradingSessionController:
-    controller = TradingSessionController(
+    class StubController(TradingSessionController):
+        def ensure_exchange(self) -> object:
+            return MagicMock()
+
+    return StubController(
         state,
         MagicMock(),
         MagicMock(),
@@ -98,8 +104,6 @@ def _make_controller(state: AppState) -> TradingSessionController:
         MagicMock(),
         MagicMock(),
     )
-    controller.ensure_exchange = MagicMock(return_value=MagicMock())
-    return controller
 
 
 def test_build_license_ui_context_for_pro_license() -> None:
@@ -211,6 +215,63 @@ def test_controller_reserves_and_releases_slot() -> None:
     assert state.running is False
     assert guard._slots["live_controller"] == 0
     assert notifications == []
+
+
+def test_controller_uses_the_initial_session_guard_through_stop_and_restart() -> None:
+    capabilities = build_capabilities_from_payload(
+        {"runtime": {"auto_trader": True}, "environments": ["paper"]},
+        effective_date=date.today(),
+    )
+    guard = CapabilityGuard(capabilities)
+    replacement = CapabilityGuard(
+        build_capabilities_from_payload(
+            {"runtime": {"auto_trader": False}, "environments": ["paper"]},
+            effective_date=date.today(),
+        )
+    )
+    state = _build_state(network="Paper", capabilities=capabilities)
+    controller = _make_controller(state)
+    state.capability_guard = guard
+
+    controller.start()
+    assert state.running
+    assert guard._slots["paper_controller"] == 1
+    state.capability_guard = replacement
+
+    controller.stop()
+    assert not state.running
+    assert guard._slots["paper_controller"] == 0
+    controller.start()
+    assert state.running
+    assert guard._slots["paper_controller"] == 1
+    assert replacement._slots["paper_controller"] == 0
+    controller.stop()
+
+
+def test_controller_requires_a_guard_when_state_declares_a_license(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capabilities = build_capabilities_from_payload(
+        {"runtime": {"auto_trader": True}, "environments": ["paper"]},
+        effective_date=date.today(),
+    )
+    state = _build_state(network="Paper", capabilities=capabilities)
+    controller = _make_controller(state)
+    ensure_exchange = MagicMock()
+    monkeypatch.setattr(controller, "ensure_exchange", ensure_exchange)
+
+    def unexpected_standalone_lookup() -> None:
+        pytest.fail("A controller with an attached license consulted the standalone guard")
+
+    monkeypatch.setattr(
+        "bot_core.ui.trading.controller.get_capability_guard", unexpected_standalone_lookup
+    )
+
+    controller.start()
+
+    assert not state.running
+    assert "strażnika" in str(state.status.get())
+    ensure_exchange.assert_not_called()
 
 
 def test_controller_blocks_futures_without_module() -> None:

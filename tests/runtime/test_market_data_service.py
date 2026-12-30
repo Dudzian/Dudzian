@@ -6,7 +6,7 @@ from bot_core.runtime.market_data_service import MarketDataServiceServicer
 from bot_core.generated import trading_pb2
 
 
-pytestmark = [pytest.mark.requires_trading_stubs, pytest.mark.unstable_windows]
+pytestmark = pytest.mark.requires_trading_stubs
 
 
 class FakeManager:
@@ -38,7 +38,7 @@ class DummyContext:
 
 @pytest.fixture(name="manager")
 def manager_fixture() -> FakeManager:
-    markets = {
+    markets: dict[str, dict[str, object]] = {
         "BTC/USDT": {
             "id": "BTCUSDT",
             "symbol": "BTC/USDT",

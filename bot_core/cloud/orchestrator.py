@@ -6,7 +6,9 @@ import json
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Mapping
+from typing import Callable, Mapping
+
+from bot_core.runtime.startup import StartupGate
 
 from bot_core.observability.metrics import MetricsRegistry, get_global_metrics_registry
 
@@ -25,11 +27,13 @@ class CloudOrchestrator:
         retrain_poll_interval: int = 60,
         metrics_registry: MetricsRegistry | None = None,
         health_hook=None,
+        metrics_publisher: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         self._context = context
         self._marketplace_interval = max(0, int(marketplace_refresh_interval or 0))
         self._retrain_interval = max(0, int(retrain_poll_interval or 0))
         self._stop_event = threading.Event()
+        self._startup_cancellation: StartupGate | None = None
         self._threads: list[threading.Thread] = []
         self._metrics = (
             metrics_registry
@@ -71,12 +75,16 @@ class CloudOrchestrator:
             },
         }
         self._health_hook = health_hook
+        self._metrics_publisher = metrics_publisher
         self._last_reported: tuple[object, object] | None = None
         healthy, last_error = self._compute_overall_health(self._health)
         self._health["_health"] = healthy
         self._health["_lastError"] = last_error
-        self._sync_metrics(self._health)
+        self._publish_metrics(self._health)
         self._emit_health(self._health)
+
+    def bind_start_cancellation(self, cancelled: StartupGate) -> None:
+        self._startup_cancellation = cancelled
 
     def start(self) -> None:
         scheduler = getattr(self._context, "retrain_scheduler", None)
@@ -104,13 +112,19 @@ class CloudOrchestrator:
             )
 
         for thread in self._threads:
-            thread.start()
+            if self._startup_cancellation is None:
+                thread.start()
+            else:
+                self._startup_cancellation.run(thread.start)
+        if self._startup_cancellation is not None:
+            self._startup_cancellation.check()
         self._set_health(status="running")
 
     def stop(self) -> None:
         self._stop_event.set()
         for thread in list(self._threads):
-            thread.join(timeout=2.0)
+            if thread.ident is not None:
+                thread.join(timeout=2.0)
         self._threads.clear()
         self._set_health(status="stopped")
 
@@ -208,7 +222,9 @@ class CloudOrchestrator:
 
     def health_snapshot(self) -> dict[str, object]:
         with self._health_lock:
-            return json.loads(json.dumps(self._health))
+            snapshot: object = json.loads(json.dumps(self._health))
+            assert isinstance(snapshot, dict)
+            return snapshot
 
     def _set_health(
         self,
@@ -220,7 +236,8 @@ class CloudOrchestrator:
             payload = dict(self._health)
             if status is not None:
                 payload["status"] = status
-            current_workers = dict(payload.get("workers") or {})
+            stored_workers = payload.get("workers")
+            current_workers = dict(stored_workers) if isinstance(stored_workers, Mapping) else {}
             if workers:
                 for name, data in workers.items():
                     entry = dict(current_workers.get(name) or {})
@@ -232,10 +249,17 @@ class CloudOrchestrator:
             payload["_health"] = healthy
             payload["_lastError"] = last_error
             self._health = payload
-            self._sync_metrics(payload)
+            self._publish_metrics(payload)
             self._emit_health(payload)
 
+    def _publish_metrics(self, snapshot: Mapping[str, object]) -> None:
+        if self._metrics_publisher is None:
+            self._sync_metrics(snapshot)
+        else:
+            self._metrics_publisher(lambda: self._sync_metrics(snapshot))
+
     def _sync_metrics(self, snapshot: Mapping[str, object]) -> None:
+        worker_errors: list[tuple[Mapping[str, str], float]] = []
         workers = snapshot.get("workers")
         if isinstance(workers, Mapping):
             for name, payload in workers.items():
@@ -245,17 +269,19 @@ class CloudOrchestrator:
                 last_error = payload.get("lastError")
                 status_value = 1.0 if enabled and not last_error else 0.0
                 self._worker_status_metric.set(status_value, labels={"worker": str(name)})
-                self._worker_last_error_metric.set(
-                    1.0 if last_error else 0.0,
-                    labels={"worker": str(name), "error": str(last_error or "")},
+                worker_errors.append(
+                    (
+                        {"worker": str(name), "error": str(last_error or "")},
+                        1.0 if last_error else 0.0,
+                    )
                 )
         overall_health = 1.0 if snapshot.get("_health") else 0.0
         last_error = snapshot.get("_lastError")
-        self._health_metric.set(overall_health)
-        self._last_error_metric.set(
-            1.0 if last_error else 0.0,
-            labels={"error": str(last_error or "")},
+        self._worker_last_error_metric.replace_samples(worker_errors)
+        self._last_error_metric.replace_samples(
+            [({"error": str(last_error or "")}, 1.0 if last_error else 0.0)]
         )
+        self._health_metric.set(overall_health)
 
     def _compute_overall_health(self, payload: Mapping[str, object]) -> tuple[bool, str | None]:
         status = payload.get("status")

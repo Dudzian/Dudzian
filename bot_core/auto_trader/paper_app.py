@@ -47,8 +47,8 @@ from bot_core.security.capabilities import LicenseCapabilities
 from bot_core.security.guards import (
     CapabilityGuard,
     LicenseCapabilityError,
+    build_capability_guard,
     get_capability_guard,
-    install_capability_guard,
 )
 from bot_core.security.license_service import LicenseService, LicenseServiceError
 from bot_core.risk.settings import RiskManagerSettings
@@ -300,7 +300,10 @@ class PaperAutoTradeApp:
         if resolved_execution_service is None and services.execution_service is not None:
             resolved_execution_service = services.execution_service
 
-        autotrader_kwargs: dict[str, Any] = {"walkforward_interval_s": None}
+        autotrader_kwargs: dict[str, Any] = {
+            "walkforward_interval_s": None,
+            "capability_guard": self.capability_guard,
+        }
         if resolved_execution_service is not None:
             autotrader_kwargs["execution_service"] = resolved_execution_service
         if bootstrap_context is not None:
@@ -341,63 +344,49 @@ class PaperAutoTradeApp:
     def _load_license_context(
         self,
     ) -> tuple[Path | None, LicenseCapabilities | None, CapabilityGuard | None, str]:
-        guard: CapabilityGuard | None = None
-        capabilities: LicenseCapabilities | None = None
-        notice = ""
-        license_path: Path | None = None
-
         context = self.bootstrap_context
         if context is not None:
-            ctx_guard = getattr(context, "capability_guard", None)
-            if isinstance(ctx_guard, CapabilityGuard):
-                guard = ctx_guard
-                capabilities = ctx_guard.capabilities
-            else:
-                ctx_capabilities = getattr(context, "license_capabilities", None)
-                if isinstance(ctx_capabilities, LicenseCapabilities):
-                    capabilities = ctx_capabilities
+            guard = getattr(context, "capability_guard", None)
+            capabilities = getattr(context, "license_capabilities", None)
+            if not isinstance(guard, CapabilityGuard) or (
+                capabilities is not None and guard.capabilities is not capabilities
+            ):
+                return None, None, None, "Brak strażnika licencji dla kontekstu AutoTradera."
+            path_value = getattr(context, "license_path", None)
+            license_path = Path(path_value) if isinstance(path_value, (str, Path)) else None
+            return license_path, guard.capabilities, guard, ""
 
-        if guard is None:
-            existing = get_capability_guard()
-            if existing is not None:
-                guard = existing
-                capabilities = existing.capabilities
+        existing = get_capability_guard()
+        if existing is not None:
+            return None, existing.capabilities, existing, ""
 
-        if guard is None and capabilities is not None:
-            guard = install_capability_guard(capabilities)
-        elif guard is not None and capabilities is None:
-            capabilities = guard.capabilities
+        public_key = os.environ.get("BOT_CORE_LICENSE_PUBLIC_KEY")
+        license_path_value = os.environ.get("BOT_CORE_LICENSE_PATH")
+        if not public_key or not license_path_value:
+            return (
+                None,
+                None,
+                None,
+                "Brak skonfigurowanej licencji offline. Skontaktuj się z opiekunem licencji.",
+            )
 
-        if guard is None:
-            public_key = os.environ.get("BOT_CORE_LICENSE_PUBLIC_KEY")
-            license_path_value = os.environ.get("BOT_CORE_LICENSE_PATH")
-            if public_key and license_path_value:
-                candidate_path = Path(license_path_value).expanduser()
-                try:
-                    service = LicenseService(verify_key_hex=public_key)
-                    snapshot = service.load_from_file(candidate_path)
-                except FileNotFoundError:
-                    notice = f"Nie znaleziono pliku licencji: {candidate_path}. Skontaktuj się z opiekunem licencji."
-                except LicenseServiceError as exc:
-                    notice = f"Nie udało się zweryfikować licencji offline: {exc}"
-                except Exception:
-                    logger.exception("Nieoczekiwany błąd podczas ładowania licencji offline")
-                    notice = "Wystąpił nieoczekiwany błąd podczas ładowania licencji offline."
-                else:
-                    capabilities = snapshot.capabilities
-                    guard = install_capability_guard(capabilities)
-                    license_path = snapshot.bundle_path
-            else:
-                notice = (
-                    "Brak skonfigurowanej licencji offline. Skontaktuj się z opiekunem licencji."
-                )
+        candidate_path = Path(license_path_value).expanduser()
+        try:
+            service = LicenseService(verify_key_hex=public_key)
+            snapshot = service.load_from_file(candidate_path)
+        except FileNotFoundError:
+            notice = f"Nie znaleziono pliku licencji: {candidate_path}. Skontaktuj się z opiekunem licencji."
+        except LicenseServiceError as exc:
+            notice = f"Nie udało się zweryfikować licencji offline: {exc}"
+        except Exception:
+            logger.exception("Nieoczekiwany błąd podczas ładowania licencji offline")
+            notice = "Wystąpił nieoczekiwany błąd podczas ładowania licencji offline."
+        else:
+            capabilities = snapshot.capabilities
+            guard = build_capability_guard(capabilities)
+            return snapshot.bundle_path, capabilities, guard, ""
 
-        if guard is not None and license_path is None:
-            path_value = getattr(context, "license_path", None) if context is not None else None
-            if isinstance(path_value, (str, Path)):
-                license_path = Path(path_value)
-
-        return license_path, capabilities, guard, notice
+        return None, None, None, notice
 
     def _evaluate_license_requirements(self) -> str:
         guard = self.capability_guard

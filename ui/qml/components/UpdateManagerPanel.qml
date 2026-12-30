@@ -77,7 +77,7 @@ Item {
                             Button {
                                 text: qsTr("Zainstaluj")
                                 enabled: manager && !manager.busy
-                                onClicked: manager.applyUpdate(modelData.id)
+                                onClicked: manager.applyUpdate(modelData.id, modelData.version)
                             }
                         }
                     }
@@ -102,7 +102,7 @@ Item {
                     Label { Layout.preferredWidth: 180; text: modelData.installedAt || modelData.patchedAt || "" }
                     Item { Layout.fillWidth: true }
                     Button {
-                        text: qsTr("Rollback")
+                        text: qsTr("Usuń wpis")
                         visible: modelData.id
                         enabled: manager && !manager.busy
                         onClicked: manager.rollbackUpdate(modelData.id)

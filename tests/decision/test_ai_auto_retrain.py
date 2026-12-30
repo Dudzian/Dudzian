@@ -6,6 +6,7 @@ from pathlib import Path
 
 from bot_core.ai.manager import AIManager
 from bot_core.ai.pipeline import QualityThresholds, load_training_manifest
+from bot_core.runtime.ai_retrain import LocalRetrainScheduler
 from bot_core.runtime.journal import InMemoryTradingDecisionJournal
 from bot_core.runtime import schedulers as schedulers_module
 from bot_core.runtime.schedulers import AutoRetrainResult, AutoRetrainScheduler
@@ -116,6 +117,24 @@ def test_auto_retrain_scheduler_registers_models_and_logs(tmp_path: Path) -> Non
     assert last_event["event"] == "ai_auto_retrain_succeeded"
     assert last_event["status"] == "success"
     assert "meta_status" not in last_event
+
+
+def test_local_retrain_scheduler_runs_supported_profile(tmp_path: Path) -> None:
+    manifest_path, _ = _build_manifest(tmp_path)
+    journal = InMemoryTradingDecisionJournal()
+    scheduler = LocalRetrainScheduler.build(
+        cron_expression="* * * * *",
+        manifest_path=manifest_path,
+        output_dir=tmp_path / "artifacts",
+        ai_manager=_build_manager(tmp_path, journal),
+        journal=journal,
+    )
+
+    assert scheduler is not None
+    results = scheduler.maybe_run(now=scheduler.next_run())
+    assert len(results) == 1
+    assert results[0].success
+    assert all(path.is_file() for path in results[0].artifacts.values())
 
 
 def test_auto_retrain_scheduler_flags_quality_failure(tmp_path: Path) -> None:

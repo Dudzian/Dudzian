@@ -6,7 +6,8 @@ import logging
 import os
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from types import EllipsisType
+from typing import Any, Iterable, TypeAlias
 
 from bot_core.security.capabilities import LicenseCapabilities
 from bot_core.security.fingerprint import (
@@ -182,6 +183,18 @@ class CapabilityGuard:
         return missing
 
 
+CapabilityGuardInput: TypeAlias = CapabilityGuard | None | EllipsisType
+USE_GLOBAL_CAPABILITY_GUARD = ...
+
+
+def resolve_capability_guard(guard: CapabilityGuardInput) -> CapabilityGuard | None:
+    """Resolve an explicit runtime guard or the standalone compatibility default."""
+
+    if isinstance(guard, EllipsisType):
+        return get_capability_guard()
+    return guard
+
+
 def set_capability_guard(guard: "CapabilityGuard | None") -> None:
     """Rejestruje globalnego strażnika licencyjnego."""
 
@@ -235,10 +248,13 @@ def install_capability_guard(
 
 __all__ = [
     "CapabilityGuard",
+    "CapabilityGuardInput",
     "LicenseCapabilityError",
+    "USE_GLOBAL_CAPABILITY_GUARD",
     "build_capability_guard",
     "get_capability_guard",
     "install_capability_guard",
     "reset_capability_guard",
+    "resolve_capability_guard",
     "set_capability_guard",
 ]

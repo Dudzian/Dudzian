@@ -45,7 +45,7 @@ from typing import (
 import numpy as np
 import pandas as pd
 
-from ._license import ensure_ai_signals_enabled
+from ._license import ensure_ai_signals_enabled, resolve_ai_capability_guard
 from .audit import (
     list_audit_reports,
     load_audit_report,
@@ -102,6 +102,8 @@ from .sandbox.scenario_runner import (
 from .sandbox.stream_ingest import SandboxStreamEvent
 
 if TYPE_CHECKING:  # pragma: no cover - tylko dla typowania
+    from bot_core.security.guards import CapabilityGuardInput
+
     from .monitoring import DataQualityAssessment, FeatureDriftAssessment
 
 logger = logging.getLogger(__name__)
@@ -1121,8 +1123,12 @@ class AIManager:
         audit_root: str | Path | None = None,
         decision_journal: TradingDecisionJournal | None = None,
         decision_journal_context: Mapping[str, Any] | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
-        ensure_ai_signals_enabled("zarządzania modelami AI")
+        self._capability_guard = resolve_ai_capability_guard(capability_guard)
+        ensure_ai_signals_enabled(
+            "zarządzania modelami AI", capability_guard=self._capability_guard
+        )
         self.ai_threshold_bps = float(ai_threshold_bps)
         self.model_dir = Path(model_dir)
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -1215,8 +1221,11 @@ class AIManager:
             init_signature = inspect.signature(_AIModels.__init__)  # type: ignore[attr-defined]
         except (TypeError, ValueError, AttributeError):
             init_signature = None
-        if init_signature is not None and "model_dir" in init_signature.parameters:
-            self._model_init_kwargs["model_dir"] = self.model_dir
+        if init_signature is not None:
+            if "model_dir" in init_signature.parameters:
+                self._model_init_kwargs["model_dir"] = self.model_dir
+            if "capability_guard" in init_signature.parameters:
+                self._model_init_kwargs["capability_guard"] = self._capability_guard
 
     # -------------------------- API pomocnicze --------------------------
     @staticmethod
@@ -2025,7 +2034,7 @@ class AIManager:
     # -------------------------- Harmonogram treningów --------------------------
     def _ensure_training_scheduler(self) -> TrainingScheduler:
         if self._training_scheduler is None:
-            self._training_scheduler = TrainingScheduler()
+            self._training_scheduler = TrainingScheduler(capability_guard=self._capability_guard)
         return self._training_scheduler
 
     def list_training_jobs(self) -> Tuple[str, ...]:
@@ -2075,7 +2084,9 @@ class AIManager:
             raise ValueError(f"Zadanie treningowe {name!r} jest już zarejestrowane")
 
         scheduler = self._ensure_training_scheduler()
-        model_factory = trainer_factory or (lambda: ModelTrainer())
+        model_factory = trainer_factory or (
+            lambda: ModelTrainer(capability_guard=self._capability_guard)
+        )
 
         default_scheduler_path = Path("audit/ai_decision/scheduler.json")
         try:
@@ -2210,7 +2221,7 @@ class AIManager:
                 raise
             destination = repository.save_model(enriched, filename=filename)
 
-            inference = DecisionModelInference(repository)
+            inference = DecisionModelInference(repository, capability_guard=self._capability_guard)
             inference.load_weights(destination)
             self._job_artifact_paths[key] = destination
 
@@ -2270,6 +2281,7 @@ class AIManager:
             dataset_provider=_dataset_provider,
             validator_factory=validator_factory,
             on_completed=_on_completed,
+            capability_guard=self._capability_guard,
         )
         scheduler.register(job)
         self._scheduled_training_jobs[key] = job
@@ -2372,7 +2384,7 @@ class AIManager:
         else:
             repository = self._decision_model_repository or self._decision_repository()
 
-        inference = DecisionModelInference(repository)
+        inference = DecisionModelInference(repository, capability_guard=self._capability_guard)
         artifact_path = Path(artifact)
         if artifact_path.is_absolute():
             if not artifact_path.exists():
@@ -2451,7 +2463,9 @@ class AIManager:
 
         for artifact_path in sources:
             try:
-                inference = DecisionModelInference(repository)
+                inference = DecisionModelInference(
+                    repository, capability_guard=self._capability_guard
+                )
                 inference.load_weights(artifact_path)
             except Exception:
                 logger.warning(
@@ -3189,7 +3203,14 @@ class AIManager:
         loader = getattr(_AIModels, "load_model", None)
         if not callable(loader):
             raise RuntimeError("configured AI backend does not expose a safe model loader")
-        model = loader(path)
+        try:
+            loader_signature = inspect.signature(loader)
+        except (TypeError, ValueError):
+            loader_signature = None
+        if loader_signature is not None and "capability_guard" in loader_signature.parameters:
+            model = loader(path, capability_guard=self._capability_guard)
+        else:
+            model = loader(path)
         self._mark_backend_ready(model)
         return model
 
@@ -3646,7 +3667,11 @@ class AIManager:
         key = self._normalize_symbol(symbol)
         schedule = self._pipeline_schedules.pop(key, None)
         if schedule and not schedule.task.done():
-            schedule.task.cancel()
+            loop = schedule.task.get_loop()
+            if loop.is_running():
+                loop.call_soon_threadsafe(schedule.task.cancel)
+            elif not loop.is_closed():
+                schedule.task.cancel()
 
     def active_pipeline_schedules(self) -> Dict[str, PipelineSchedule]:
         return dict(self._pipeline_schedules)
@@ -3929,6 +3954,10 @@ class AIManager:
     ) -> PipelineSchedule:
         """Zaplanuj cykliczne uruchamianie pipeline'u selekcji modeli."""
 
+        normalized_symbol = self._normalize_symbol(symbol)
+        existing = self._pipeline_schedules.get(normalized_symbol)
+        if existing is not None and not existing.task.done():
+            raise ValueError(f"Pipeline dla {normalized_symbol} ma już aktywny harmonogram.")
         model_types_tuple = tuple(model_types)
         runner = self._pipeline_schedule_runner(
             symbol,
@@ -3942,7 +3971,7 @@ class AIManager:
         )
         task: asyncio.Task[None] = asyncio.create_task(runner())
         schedule = PipelineSchedule(
-            symbol=self._normalize_symbol(symbol),
+            symbol=normalized_symbol,
             interval_seconds=float(interval_seconds),
             task=task,
             model_types=model_types_tuple,

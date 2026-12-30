@@ -109,12 +109,12 @@ def test_import_extraction_interruption_cleans_partial_directory(
     package_path = _build_test_package(tmp_path)
     extracted: list[Path] = []
 
-    def interrupt_extract(archive: tarfile.TarFile, path: Path) -> None:
+    def interrupt_extract(archive: Path, path: Path) -> None:
         extracted.append(path)
         (path / "partial.bin").write_bytes(b"partial")
         raise KeyboardInterrupt("extraction interrupted")
 
-    monkeypatch.setattr(tarfile.TarFile, "extractall", interrupt_extract)
+    monkeypatch.setattr("core.update.offline_updater.extract_update_archive", interrupt_extract)
     with pytest.raises(KeyboardInterrupt, match="extraction interrupted"):
         import_offline_package(package_path, tmp_path / "packages", hmac_key=b"test-import-key")
 
@@ -177,6 +177,7 @@ def test_import_destination_failure_cleans_extraction(
 
     def record_extraction(path: Path) -> Path:
         staging = original_extract(path)
+        assert isinstance(staging, Path)
         extracted.append(staging)
         return staging
 
@@ -213,7 +214,9 @@ def _create_payload(tmp_path: Path) -> Path:
 
 
 def _read_manifest(path: Path) -> dict[str, object]:
-    return json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    assert isinstance(manifest, dict)
+    return manifest
 
 
 def test_import_offline_package_success(tmp_path: Path) -> None:
@@ -246,7 +249,9 @@ def test_import_offline_package_success(tmp_path: Path) -> None:
     manifest = _read_manifest(result.target_directory)
     assert manifest["id"] == "demo"
     assert manifest["version"] == "1.2.3"
-    assert manifest.get("signature", "").startswith(result.manifest.artifacts[0].sha256[:32])
+    signature = manifest.get("signature")
+    assert isinstance(signature, str)
+    assert signature.startswith(result.manifest.artifacts[0].sha256[:32])
     assert (result.target_directory / "payload.tar").exists()
 
 

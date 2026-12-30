@@ -9,7 +9,7 @@
 - `scripts/package_offline_release.py` buduje paczkę offline i zapisuje manifest.
 - `scripts/offline_update.py` udostępnia polecenia:
   - `prepare-release` – pakuje modele/strategie z `data/models` oraz `data/strategies` do archiwum `.tar.gz`, buduje manifest i (opcjonalnie) podpisuje go HMAC.
-  - `verify-release` – weryfikuje sumy kontrolne i podpis manifestu.
+  - `verify-release` – sprawdza inwentarz i sumy kontrolne, a z kluczem także podpis manifestu.
   - `install-release` – instaluje paczkę do lokalnych katalogów, tworząc kopie zapasowe w `var/offline_updates/backups`.
 - Moduł `core.update.installer` obsługuje pakowanie, weryfikację i instalację offline.
 
@@ -25,15 +25,16 @@ python deploy/packaging/build_pyinstaller_bundle.py \
 python scripts/offline_update.py prepare-release \
   --version 2024.07 \
   --output var/releases/offline-2024.07.tar.gz \
-  --signing-key release=BASE64SECRET
+  --signing-key-stdin --signing-key-id release < /chroniony/release_hmac.key
 
 python scripts/offline_update.py verify-release \
   --archive var/releases/offline-2024.07.tar.gz \
-  --signing-key release=BASE64SECRET
+  --signing-key-stdin --signing-key-id release < /chroniony/release_hmac.key
 
 python scripts/offline_update.py install-release \
   --archive var/releases/offline-2024.07.tar.gz \
-  --models-dir data/models --strategies-dir data/strategies
+  --models-dir data/models --strategies-dir data/strategies \
+  --signing-key-stdin < /chroniony/release_hmac.key
 ```
 
 ## Canonical Windows acceptance

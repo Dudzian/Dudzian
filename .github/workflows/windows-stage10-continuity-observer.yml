@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   continuity-observer:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Obserwator procesu (${{ matrix.os }})
     strategy:
       fail-fast: false

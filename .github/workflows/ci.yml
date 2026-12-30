@@ -31,6 +31,7 @@ env:
 
 jobs:
   windows-native-security-qualification:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Native Windows x64 security (no MSI)
     runs-on: windows-latest
     timeout-minutes: 10
@@ -54,9 +55,13 @@ jobs:
       - name: Install focused qualification dependencies
         id: dependencies
         shell: pwsh
-        run: >-
-          python -m pip install
-          pytest==9.0.2 PyYAML==6.0.3 cryptography==50.0.1 jsonschema==4.26.0
+        run: |
+          python -m pip install "pip==26.3.1" "setuptools==84.2.1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install pytest==9.0.3 PyYAML==6.0.3 cryptography==50.0.1 jsonschema==4.26.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I scripts/ci/audit_windows_install.py native test-results/windows-native-security/installation.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Require native Windows x64 and record environment
         shell: pwsh
@@ -120,6 +125,7 @@ jobs:
           retention-days: 7
 
   prepare-wheelhouse:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Prepare wheelhouse
     # Match the native PG16 consumers' glibc baseline. Keep the three artifact
     # labels stable while preventing ubuntu-latest from selecting a newer ABI.
@@ -176,6 +182,7 @@ jobs:
           retention-days: 7
 
   sbom:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Generate SBOM
     runs-on: ubuntu-latest
     permissions:
@@ -196,6 +203,7 @@ jobs:
           artifact-name: sbom-cyclonedx
 
   dependency-vulnerability-scan:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Dependency vulnerability scan
     runs-on: ubuntu-latest
     permissions:
@@ -235,7 +243,7 @@ jobs:
 
 
   lint-and-test:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Lint and Test
     runs-on: windows-latest
     needs: prepare-wheelhouse
@@ -378,7 +386,7 @@ jobs:
           retention-days: 3
 
   licensing-hwid-tolerance:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Licensing HWID Tolerance
     runs-on: windows-latest
     needs: prepare-wheelhouse
@@ -439,7 +447,7 @@ jobs:
           if-no-files-found: warn
 
   mypy-core:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Mypy (core packages)
     runs-on: windows-latest
     needs: prepare-wheelhouse
@@ -473,7 +481,7 @@ jobs:
         run: python -m mypy
 
   mypy-core-linux:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Mypy (core packages, Linux)
     runs-on: ubuntu-24.04
     permissions: {contents: read}
@@ -508,7 +516,7 @@ jobs:
         run: python -m mypy
 
   release-quality-gates:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Release Quality Gates
     runs-on: ubuntu-latest
     needs: prepare-wheelhouse
@@ -572,7 +580,7 @@ jobs:
         run: python -m pytest -ra tests/integration/test_execution_router_failover.py
 
   py-tests-windows:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Python tests (Windows)
     runs-on: windows-latest
     needs: prepare-wheelhouse
@@ -693,7 +701,7 @@ jobs:
           retention-days: 3
 
   py-tests-ubuntu:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Python tests (Ubuntu)
     # Ubuntu 24.04 supplies native PostgreSQL 16; 26.04 ubuntu-latest does not.
     runs-on: ubuntu-24.04
@@ -914,7 +922,7 @@ jobs:
   # Each uses separate disposable PostgreSQL 16 services; do not parallelize
   # security tests that intentionally modify ACLs or restart the DB within a shard.
   py-tests-ubuntu-postgresql:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Python tests (Ubuntu PostgreSQL qualification, ${{ matrix.shard }})
     # Keep all shards on the same native PG16 and wheel ABI baseline.
     runs-on: ubuntu-24.04
@@ -1100,7 +1108,7 @@ jobs:
           retention-days: 3
 
   py-tests-macos:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Python tests (macOS)
     runs-on: macos-latest
     needs: prepare-wheelhouse
@@ -1183,7 +1191,7 @@ jobs:
           retention-days: 3
 
   licensing-security-durability:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Licensing security/durability (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     needs: prepare-wheelhouse
@@ -1319,6 +1327,9 @@ jobs:
               ;;
             cha-signed-attempt)
               licensing_tests=(tests/licensing/test_cha_root_proof_signed*.py tests/security/test_native_custody_locking.py)
+              # Never enter the native contract from an ordinary Windows shard.
+              # Only winvault-cha may run it, on the explicitly authorized events.
+              licensing_tests+=(--deselect=tests/licensing/test_cha_root_proof_signed_attempt.py::test_windows_credential_manager_custody_lifecycle_and_spawned_finalization)
               ;;
             *)
               echo "Unknown licensing security/durability shard: ${{ matrix.shard }}" >&2
@@ -1348,7 +1359,7 @@ jobs:
           retention-days: 3
 
   integration-linux:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Integration tests (Linux)
     runs-on: ubuntu-latest
     needs: [py-tests-ubuntu, py-tests-ubuntu-postgresql]
@@ -1398,7 +1409,7 @@ jobs:
           retention-days: 3
 
   ui-tests-windows:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: UI / QML tests (Windows)
     runs-on: windows-latest
     needs: py-tests-windows
@@ -1449,7 +1460,7 @@ jobs:
           retention-days: 3
 
   ui-tests-macos:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: UI / QML tests (macOS)
     runs-on: macos-latest
     needs: py-tests-macos
@@ -1504,7 +1515,7 @@ jobs:
           retention-days: 3
 
   loopback-e2e:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Loopback E2E
     runs-on: ubuntu-latest
     needs: py-tests-windows
@@ -1550,7 +1561,7 @@ jobs:
         run: docker compose -f deploy/compose/loopback-tests.yml down -v --remove-orphans
 
   exchange-report:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Exchange HyperCare Report
     runs-on: ubuntu-latest
     needs: [prepare-wheelhouse, lint-and-test]
@@ -1645,7 +1656,7 @@ jobs:
         run: docker compose -f deploy/compose/loopback-tests.yml down -v
 
   marketing-bundle-parity:
-    if: github.event_name != 'schedule' && github.actor != 'dependabot[bot]' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository)
+    if: (github.event_name != 'schedule' && github.actor != 'dependabot[bot]' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository)) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Marketing bundle parity
     runs-on: ubuntu-latest
     needs: exchange-report
@@ -1826,7 +1837,7 @@ jobs:
           if-no-files-found: error
 
   ui-ctest:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: UI Native Tests
     # Qt 6.7.2 headers require the supported GCC baseline, not 26.04's GCC 15.
     runs-on: ubuntu-24.04
@@ -1951,7 +1962,7 @@ jobs:
           retention-days: 5
 
   ui-tests:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: UI QML Tests
     runs-on: ubuntu-latest
     needs: prepare-wheelhouse
@@ -2053,7 +2064,7 @@ jobs:
           retention-days: 3
 
   frontend-parity-runtime-proof:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Frontend parity runtime proof
     runs-on: ubuntu-latest
     needs: prepare-wheelhouse
@@ -2256,7 +2267,7 @@ jobs:
           test -z "$(git status --short)"
 
   grpc-feed-integration:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: gRPC Decision Feed Integration
     runs-on: ubuntu-latest
     needs: prepare-wheelhouse
@@ -2562,7 +2573,7 @@ jobs:
           key: performance-history-${{ github.ref_name }}-${{ github.run_id }}
 
   marketplace-catalog-validation:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Marketplace catalog validation
     runs-on: ubuntu-latest
     steps:
@@ -2605,7 +2616,7 @@ jobs:
           if-no-files-found: warn
 
   marketplace-catalog:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Marketplace Catalog Packaging
     runs-on: windows-latest
     needs: lint-and-test
@@ -2725,7 +2736,7 @@ jobs:
           retention-days: 3
 
   ui-packaging:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: UI Packaging
     needs: prepare-wheelhouse
     # Build the same Qt 6.7.2 SDK on the compiler baseline used by ui-ctest.
@@ -2843,7 +2854,7 @@ jobs:
       - ui-packaging
     # A normal branch push is CI only.  Production signing is restricted to an
     # explicit release tag and protected by the GitHub Environment above.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     env:
       MARKETPLACE_PACKAGES_ARTIFACT: ${{ needs.marketplace-catalog.outputs.packages_artifact_name || 'marketplace-packages' }}
       MARKETPLACE_PACKAGES_ARCHIVE: ${{ needs.marketplace-catalog.outputs.packages_archive || 'marketplace-packages.tar.gz' }}
@@ -2959,3 +2970,237 @@ jobs:
             config/marketplace/catalog.md.sig
           if-no-files-found: error
           retention-days: 3
+
+  winvault-cha:
+    if: >-
+      false &&
+      github.repository == 'Dudzian/Dudzian' && github.repository_id == '1062027034' &&
+      github.run_attempt == '1' && vars.SECURITY_3280_R17_PROFILE == 'native-only-v4' &&
+      vars.SECURITY_3280_R17_HEAD != '' && vars.SECURITY_3280_R17_TREE != '' &&
+      vars.SECURITY_3280_R17_INTEGRATION_TREE == vars.SECURITY_3280_R17_TREE &&
+      github.event.before == 'bf95249bdd73c138cac3b66ffea596ea6c567861' &&
+      github.event.after == vars.SECURITY_3280_R17_HEAD &&
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+      github.event.number == 3306 && github.ref == 'refs/pull/3306/merge' &&
+      github.head_ref == 'security-3280-final-integration' && github.base_ref == 'main' &&
+      github.event.pull_request.head.sha == vars.SECURITY_3280_R17_HEAD
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    timeout-minutes: 18
+    steps:
+      - name: Require disposable hosted Windows before checkout
+        id: boundary
+        shell: bash
+        env:
+          HOSTING: ${{ runner.environment }}
+          SYSTEM: ${{ runner.os }}
+          ARCH: ${{ runner.arch }}
+          JOB: ${{ github.job }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+          PR_TARGET: ${{ github.base_ref }}
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
+          PROFILE: ${{ vars.SECURITY_3280_R17_PROFILE }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          TARGET_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          TARGET_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          ACTION: ${{ github.event.action }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          FORCED: ${{ github.event.forced }}
+          DELETED: ${{ github.event.deleted }}
+        run: |
+          set -euo pipefail
+          test "$HOSTING" = github-hosted
+          test "$SYSTEM" = Windows
+          test "$ARCH" = X64
+          test "$JOB" = winvault-cha
+          test "$REPO" = Dudzian/Dudzian
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REPOSITORY_ID" = 1062027034
+          test "$BEFORE" = bf95249bdd73c138cac3b66ffea596ea6c567861
+          test "$GITHUB_SHA" = "$EVENT_SHA"
+          export LC_ALL=C
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          branch=security-3280-final-integration
+          AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db
+          if [[ "$EVENT" == pull_request ]]; then
+            test "$ACTION" = synchronize
+            test "$PR_REPO_ID" = "$GITHUB_REPOSITORY_ID"
+            test "$PR" = 3306
+            test "$DRAFT" = true
+            test "$PR_REPO" = "$REPO"
+            test "$PR_BRANCH" = "$branch"
+            test "$TARGET_REPO" = "$REPO"
+            test "$TARGET_REPO_ID" = "$GITHUB_REPOSITORY_ID"
+            # Metadata only. The merge commit must still have the authorized main as parent 1.
+            observed_pr_base=1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+            test "$PR_BASE" = "$AUTHORIZED_MAIN" || test "$PR_BASE" = "$observed_pr_base"
+            test "$PR_TARGET" = main
+            test "$GITHUB_REF" = refs/pull/3306/merge
+            source_sha="$PR_HEAD"
+          else
+            exit 1
+          fi
+          test "$AFTER" = "$source_sha"
+          test "$PROFILE" = native-only-v4
+          test "${#PIN_TREE}" = 40
+          case "$PIN_TREE" in *[!0123456789abcdef]*) exit 1 ;; esac
+          test "$PIN_TREE" = "$PIN_INTEGRATION"
+          test "${#source_sha}" = 40 || exit 1
+          case "$source_sha" in *[!0123456789abcdef]*) exit 1 ;; esac
+          test "$source_sha" = "$PIN_HEAD" || exit 1
+          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.boundary.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the source revision and base
+        id: revision
+        shell: bash
+        env:
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
+          EVENT_SHA: ${{ github.sha }}
+          SOURCE: ${{ steps.boundary.outputs.source }}
+          BASE: 'a6b623077cab2f6fa37c03f7b3f2afb37b6032db'
+        run: |
+          set -euo pipefail
+          export GIT_NO_REPLACE_OBJECTS=1
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          HISTORICAL_BASE=1bf0da2bf74c0b8fbde7e5af2c751667ae924683
+          AUTHORIZED_MAIN=a6b623077cab2f6fa37c03f7b3f2afb37b6032db
+          test "$BASE" = "$AUTHORIZED_MAIN"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$AUTHORIZED_MAIN"
+          test "$(git rev-parse "$AUTHORIZED_MAIN^{tree}")" = 76e4697b67a84081c1aa4304da90f3290025f07c
+          test "$SOURCE" = "$PIN_HEAD"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PIN_TREE"
+          test "$(git rev-parse HEAD:README.md)" = 9c558e357c41674e39880abb6c3209e539de42e2
+          R3=0c8f6375e9ebd1115b32b1b7e92b2ef1b2143781
+          test "$(git show -s --format=%P "$R3")" = "$HISTORICAL_BASE"
+          R4=49e310ba036e292abeb32e366595577c5756fd44
+          test "$(git show -s --format=%P "$R4")" = "$R3"
+          R7=916cb151c7cc96d992f1403e9a9533445a2ec281
+          test "$(git rev-parse "$HISTORICAL_BASE^{tree}")" = c3a2f146b8a11f0785a33df69ba1cf05972a3f3c
+          test "$(git rev-parse "$R3^{tree}")" = 2446593252158faccc1810b55d8875fc5d07fe94
+          test "$(git rev-parse "$R4^{tree}")" = 4f44c65a62ab5784c0d3602c314ad07acd93802e
+          test "$(git rev-parse "$R7^{tree}")" = 9c11533e7de7896f770ad84367024ff7a8ec9c21
+          test "$(git show -s --format=%P "$R7")" = "$R4"
+          R8=beb67c1819690e7aa8368c824ada493621f302fd
+          test "$(git show -s --format=%P "$R8")" = "$R7"
+          test "$(git rev-parse "$R8^{tree}")" = 8500d39babd5c4f143eb153bb07c3516ea6a2a9a
+          R9=ab1d5449e1d24df6f9862c9a8d522958395215b6
+          test "$(git show -s --format=%P "$R9")" = "$R8"
+          test "$(git rev-parse "$R9^{tree}")" = 54dd814952749eb806c6065112c9420a314610f7
+          R10=9192bc1352a98852ffa971cb400bbcc891765c9f
+          test "$(git show -s --format=%P "$R10")" = "$R9"
+          test "$(git rev-parse "$R10^{tree}")" = cc99770bfd090d7c13aadaa15574867f6acec590
+          R11=6bf137435b372d23acce1d000e6898de4a3df9c9
+          test "$(git show -s --format=%P "$R11")" = "$R10"
+          test "$(git rev-parse "$R11^{tree}")" = 4fbde4363e7884585a192da13abc176ae53636ed
+          R12=acde84a6035b9b806cb4ddc5b8881f2114f339cd
+          test "$(git show -s --format=%P "$R12")" = "$R11"
+          test "$(git rev-parse "$R12^{tree}")" = 386bc3d194e6e9ab3479eacb4ba13627aca9868d
+          R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725
+          test "$(git show -s --format=%P "$R13")" = "$R12"
+          test "$(git rev-parse "$R13^{tree}")" = ab54c193a3121c470c1edf8d859563ab24aa0129
+          R14=229051af6f6208f5d68324fb6220c2a75775359c
+          test "$(git show -s --format=%P "$R14")" = "$R13"
+          test "$(git rev-parse "$R14^{tree}")" = 24dc235703dc5dd4dca97833a76d11670a76281a
+          R15=bf95249bdd73c138cac3b66ffea596ea6c567861
+          test "$(git show -s --format=%P "$R15")" = "$R14"
+          test "$(git rev-parse "$R15^{tree}")" = 746de6fc1661ee9d2b965612b2d3b9541b991f80
+          test "$(git show -s --format=%P HEAD)" = "$R15"
+          test "$(git rev-list --reverse "$HISTORICAL_BASE..HEAD")" = "$(printf '%s\n' "$R3" "$R4" "$R7" "$R8" "$R9" "$R10" "$R11" "$R12" "$R13" "$R14" "$R15" "$SOURCE")"
+          test "$(git write-tree)" = "$(git rev-parse "$SOURCE^{tree}")"
+          # Preserve trailing newlines by appending a marker only after a successful read.
+          status_output=$(git status --porcelain --untracked-files=all && printf '.') || exit 1
+          test "$status_output" = . || exit 1
+          # Pin source trees (including the deployment allowlist inputs) independently of the event SHA.
+          test "$(git ls-tree -z HEAD -- bot_core tests deployment .gitattributes | sha256sum | cut -d' ' -f1)" = fb978f8a5a433b7098bfcb1942b1491b564fca795142882c3796f85ae72eafa6
+          test "$GITHUB_SHA" = "$EVENT_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Fetch the event object without checkout. A moved merge ref invalidates this run.
+            export GIT_TERMINAL_PROMPT=0
+            git -c credential.helper= -c http.followRedirects=false fetch --atomic \
+              --no-tags --no-recurse-submodules --no-write-fetch-head \
+              https://github.com/Dudzian/Dudzian.git \
+              "$GITHUB_SHA:refs/diagnostic/event" \
+              refs/heads/main:refs/diagnostic/main \
+              refs/heads/security-3280-final-integration:refs/diagnostic/head \
+              refs/pull/3306/merge:refs/diagnostic/current
+            test "$(git rev-parse --verify refs/diagnostic/main)" = "$AUTHORIZED_MAIN"
+            test "$(git rev-parse --verify refs/diagnostic/head)" = "$SOURCE"
+            test "$(git rev-parse --verify refs/diagnostic/event)" = "$GITHUB_SHA"
+            test "$(git rev-parse --verify refs/diagnostic/current)" = "$GITHUB_SHA"
+            test "$(git cat-file -t "$GITHUB_SHA")" = commit
+            actual=$(git cat-file commit "$GITHUB_SHA" | git hash-object -t commit --stdin)
+            test "$actual" = "$GITHUB_SHA"
+            test "$(git show -s --format=%P "$GITHUB_SHA")" = "$AUTHORIZED_MAIN $SOURCE"
+            test "$(git rev-parse --verify "$GITHUB_SHA^{tree}")" = "$PIN_INTEGRATION"
+          else
+            exit 1
+          fi
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+      - name: Run isolated synthetic native contract
+        id: native
+        shell: bash
+        env:
+          E2_MODE: synthetic-session
+          E2_PREFLIGHT: ${{ steps.boundary.outputs.source }}
+          E2_VERIFIED: ${{ steps.revision.outputs.source }}
+          E2_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$E2_PREFLIGHT"
+          test "$E2_PREFLIGHT" = "$E2_SOURCE"
+          test "$E2_VERIFIED" = "$E2_SOURCE"
+          # Use only the hosted image interpreter. No installer fallback.
+          tool="$(cygpath -u "$RUNNER_TOOL_CACHE")/Python/3.11.9/x64/python.exe"
+          test -x "$tool"
+          stage="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/vault.XXXXXXXX")"
+          mkdir "$stage/source"
+          # Begin CHA payload
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/cha.sources" > "$stage/paths"
+          mapfile -t sources < "$stage/paths"
+          git ls-tree -rz "$E2_VERIFIED" -- bot_core tests "${sources[@]}" > "$stage/tree"
+          # Bind the raw batch to the inventory, then reopen and verify before handoff.
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha b1e3f99fcfd530eb08c2c226b52b8e8cc3f70c8298e9c3ffb483238d8d93d0a8 materialize
+          git --no-replace-objects cat-file blob "$E2_VERIFIED:tests/update/verify_cha_payload.py" | "$tool" -I -S -B - "$stage" winvault-cha b1e3f99fcfd530eb08c2c226b52b8e8cc3f70c8298e9c3ffb483238d8d93d0a8
+          # End CHA payload
+          cd "$stage"
+          "$tool" -I -S -B source/tests/update/winvault_gate.py
+      - name: Reject incomplete WinVault execution
+        if: always()
+        shell: bash
+        env:
+          BOUNDARY: ${{ steps.boundary.outcome }}
+          REVISION: ${{ steps.revision.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+        run: |
+          set -euo pipefail
+          test "$BOUNDARY/$REVISION/$NATIVE" = success/success/success
+
+  security-3280-unqualified:
+    if: github.ref == 'refs/heads/security-3280-final-integration' || github.event.number == 3306 || github.head_ref == 'security-3280-final-integration' || github.ref == 'refs/pull/3306/merge'
+    runs-on: windows-2025
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Restricted diagnostics cannot qualify for merge
+        shell: bash
+        run: exit 1

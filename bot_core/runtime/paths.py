@@ -49,26 +49,29 @@ class DesktopAppPaths:
     salt_file: Path
     secret_vault_file: Path
 
+    def ensure_directories(self) -> None:
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.text_log_file.parent.mkdir(parents=True, exist_ok=True)
+        self.presets_dir.mkdir(exist_ok=True)
+        self.models_dir.mkdir(exist_ok=True)
+
 
 def _build_paths_for_root(
     app_root: Path,
     *,
     logs_dir: Path | None = None,
     text_log_file: Path | None = None,
+    create_directories: bool = True,
 ) -> DesktopAppPaths:
     app_root = app_root.resolve()
     resolved_logs_dir = logs_dir or app_root / "logs"
-    resolved_logs_dir.mkdir(parents=True, exist_ok=True)
     resolved_text_log = text_log_file or resolved_logs_dir / "trading.log"
-    resolved_text_log.parent.mkdir(parents=True, exist_ok=True)
 
     presets_dir = app_root / "presets"
-    presets_dir.mkdir(exist_ok=True)
 
     models_dir = app_root / "models"
-    models_dir.mkdir(exist_ok=True)
 
-    return DesktopAppPaths(
+    paths = DesktopAppPaths(
         app_root=app_root,
         logs_dir=resolved_logs_dir,
         text_log_file=resolved_text_log,
@@ -81,6 +84,9 @@ def _build_paths_for_root(
         salt_file=app_root / "salt.bin",
         secret_vault_file=(app_root / "api_keys.vault"),
     )
+    if create_directories:
+        paths.ensure_directories()
+    return paths
 
 
 def build_desktop_app_paths(
@@ -100,10 +106,16 @@ def build_desktop_app_paths_from_root(
     *,
     logs_dir: Path | None = None,
     text_log_file: Path | None = None,
+    create_directories: bool = True,
 ) -> DesktopAppPaths:
     """Buduje strukturę ścieżek na podstawie katalogu aplikacji desktopowej."""
 
-    return _build_paths_for_root(Path(app_root), logs_dir=logs_dir, text_log_file=text_log_file)
+    return _build_paths_for_root(
+        Path(app_root),
+        logs_dir=logs_dir,
+        text_log_file=text_log_file,
+        create_directories=create_directories,
+    )
 
 
 @dataclass(frozen=True)

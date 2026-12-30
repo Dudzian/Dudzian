@@ -1,23 +1,20 @@
 import json
 from concurrent import futures
 from pathlib import Path
-from types import SimpleNamespace
-
 import grpc
 import pytest
 
 from bot_core.cloud.config import CloudAllowedClientConfig, CloudSecurityConfig
 from bot_core.cloud.security import CloudAuthInterceptor, CloudAuthServicer, CloudSecurityManager
+from bot_core.config.models import CloudClientConfig
 from bot_core.generated import trading_pb2, trading_pb2_grpc
 from bot_core.runtime.cloud_client import (
     CloudClientOptions,
+    LicenseIdentity,
     load_cloud_client_options,
     load_license_identity,
     perform_cloud_handshake,
 )
-
-
-pytestmark = pytest.mark.unstable_windows
 
 
 class _RuntimeStub(trading_pb2_grpc.RuntimeServiceServicer):
@@ -66,7 +63,7 @@ def test_load_license_identity_reads_file(tmp_path: Path) -> None:
     assert identity is not None
     assert identity.license_id == "LIC-TEST"
     assert identity.fingerprint == "HW-123"
-    assert identity.source.endswith("demo.lic")
+    assert identity.source is not None and identity.source.endswith("demo.lic")
 
 
 @pytest.mark.parametrize(
@@ -100,6 +97,10 @@ def test_perform_cloud_handshake_respects_metadata_override_contract(
         def __init__(self, channel) -> None:
             captured["channel"] = channel
 
+        def IssueChallenge(self, request, *, metadata, timeout):
+            captured["challenge_metadata"] = tuple(metadata)
+            return trading_pb2.CloudChallengeResponse(nonce="server-challenge", ttl_seconds=60)
+
         def AuthorizeClient(self, request, *, metadata, timeout):
             captured["metadata"] = tuple(metadata)
             captured["timeout"] = timeout
@@ -108,12 +109,12 @@ def test_perform_cloud_handshake_respects_metadata_override_contract(
 
     options = CloudClientOptions(
         config_path=Path("config/cloud/client.yaml"),
-        client=SimpleNamespace(address="127.0.0.1:50052"),
+        client=CloudClientConfig(address="127.0.0.1:50052"),
         metadata=[("x-default", "1")],
         tls_credentials=None,
         authority_override=None,
     )
-    identity = SimpleNamespace(license_id="LIC-1", fingerprint="HW-1")
+    identity = LicenseIdentity(license_id="LIC-1", fingerprint="HW-1")
 
     monkeypatch.setattr("bot_core.runtime.cloud_client._build_channel", lambda *_: _DummyChannel())
     monkeypatch.setattr(
@@ -139,6 +140,10 @@ def test_perform_cloud_handshake_respects_metadata_override_contract(
 
     assert result.status == "ok"
     assert captured["metadata"] == expected_metadata
+    assert captured["challenge_metadata"] == expected_metadata
+    request = captured["request"]
+    assert isinstance(request, trading_pb2.CloudAuthRequest)
+    assert request.nonce == "server-challenge"
     assert captured.get("closed") is True
 
 
@@ -179,3 +184,59 @@ auto_connect: true
     assert result.status == "ok"
     assert result.session_token
     assert manager.requires_handshake
+
+
+@pytest.mark.parametrize(
+    "failure", ["unimplemented", "empty", "oversized", "bad_ttl", "missing_secret"]
+)
+def test_cloud_client_does_not_fall_back_without_valid_challenge(monkeypatch, failure: str) -> None:
+    from bot_core.runtime.cloud_client import LicenseIdentity
+    from bot_core.security.fingerprint import FingerprintError
+
+    calls = []
+
+    class Channel:
+        def close(self):
+            calls.append("closed")
+
+    class Unsupported(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNIMPLEMENTED
+
+        def details(self):
+            return "challenge unsupported"
+
+    class Stub:
+        def __init__(self, channel):
+            pass
+
+        def IssueChallenge(self, request, **kwargs):
+            if failure == "unimplemented":
+                raise Unsupported()
+            return trading_pb2.CloudChallengeResponse(
+                nonce=""
+                if failure == "empty"
+                else "x" * 129
+                if failure == "oversized"
+                else "nonce",
+                ttl_seconds=0 if failure == "bad_ttl" else 60,
+            )
+
+        def AuthorizeClient(self, request, **kwargs):
+            calls.append("authorize")
+            raise AssertionError("Must not authorize without a signed server challenge")
+
+    def missing_secret(*args, **kwargs):
+        raise FingerprintError("synthetic missing secret")
+
+    options = CloudClientOptions(
+        Path("unused"), CloudClientConfig(address="127.0.0.1:50052"), [], None, None
+    )
+    monkeypatch.setattr("bot_core.runtime.cloud_client._build_channel", lambda *_: Channel())
+    monkeypatch.setattr("bot_core.runtime.cloud_client.trading_pb2_grpc.CloudAuthServiceStub", Stub)
+    if failure == "missing_secret":
+        monkeypatch.setattr("bot_core.runtime.cloud_client.sign_license_payload", missing_secret)
+    result = perform_cloud_handshake(options, LicenseIdentity("LIC-TEST", "HW-TEST"))
+    assert result.status == ("missing_secret" if failure == "missing_secret" else "error")
+    assert result.session_token is None
+    assert calls == ["closed"]

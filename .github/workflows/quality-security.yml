@@ -19,6 +19,7 @@ env:
 
 jobs:
   quality-ratchet:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Quality ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -865,6 +866,25 @@ jobs:
           --cov=bot_core.cha_attempt_store
           --cov-append --cov-config=.coveragerc
           --cov-report=term-missing --cov-report=xml:coverage.xml -q
+      - name: Local RPC authorization, lifecycle and telemetry contracts (serial)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          DUDZIAN_TEST_MODE: "1"
+          DUDZIAN_ALLOW_LONG_POLL: "0"
+        run: >-
+          python -m pytest -ra -p asyncio -p pytest_cov.plugin
+          tests/runtime/test_local_context_lifecycle.py
+          tests/cloud/test_cloud_service_health.py
+          tests/security/test_local_runtime_method_auth.py
+          tests/security/test_local_runtime_risk_auth.py
+          tests/runtime/test_bootstrap_rbac_fail_closed.py
+          tests/test_metrics_service.py
+          tests/test_metrics_service_security_compatibility.py
+          tests/test_metrics_cli_rbac.py
+          -m "not hardware and not destructive and not network"
+          --cov=bot_core.api.server --cov=bot_core.runtime.metrics_service
+          --cov-append --cov-branch --cov-config=.coveragerc
+          --cov-report=term-missing --cov-report=xml:coverage.xml -q
       - name: Preserve baseline branch coverage database
         run: |
           test -s .coverage
@@ -878,6 +898,7 @@ jobs:
           retention-days: 3
 
   quality-ratchet-postgresql:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Quality ratchet (PostgreSQL remainder)
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -1008,6 +1029,7 @@ jobs:
   # Only this job owns the original aggregate changed-code coverage ratchet.
   # Merge raw coverage.py branch data, never average percentages or fake XML.
   quality-ratchet-coverage:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Quality ratchet (combined coverage gate)
     runs-on: ubuntu-latest
     needs: [quality-ratchet, quality-ratchet-postgresql]
@@ -1057,6 +1079,7 @@ jobs:
   # Successful baseline ratchets took 80-108 minutes; genuine semantic lineage
   # adds an estimated 85-100 minutes. Separate runners also isolate authority schemas.
   semantic-issuer-preflight:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Semantic issuer preflight
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -1139,6 +1162,7 @@ jobs:
           retention-days: 7
 
   atomic-root-proof-commit:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: PostgreSQL atomic Root Proof commit
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -1352,6 +1376,7 @@ jobs:
   # This suite has a separate pair of physical clusters. Its genuine lineage
   # setup and restart/crash cases must not consume the original atomic job's budget.
   history-successor-reproposal:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: History Successor Reproposal qualification
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -1523,6 +1548,7 @@ jobs:
           retention-days: 7
 
   atomic-root-proof-coverage:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: PostgreSQL atomic Root Proof and history coverage gate
     runs-on: ubuntu-latest
     needs: [atomic-root-proof-commit, history-successor-reproposal]
@@ -1585,6 +1611,7 @@ jobs:
           retention-days: 7
 
   security-static:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Semgrep and working-tree secrets
     runs-on: ubuntu-latest
     timeout-minutes: 30

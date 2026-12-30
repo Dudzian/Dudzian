@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable
+from types import EllipsisType
+from typing import TYPE_CHECKING, Any, Callable, TypedDict
 from urllib import error as urllib_error, request as urllib_request
 
 from bot_core.alerts import AlertMessage, DefaultAlertRouter, InMemoryAlertAuditLog
@@ -20,11 +21,14 @@ from bot_core.alerts.base import AlertChannel, AlertDeliveryError
 from bot_core.http_url import require_http_request, require_http_url
 from bot_core.observability._tag_utils import extract_tag
 
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuard
+
 try:  # pragma: no cover - security guard jest opcjonalny w light runtime
     from bot_core.security.guards import get_capability_guard
 except Exception:  # pragma: no cover - brak security stack nie blokuje telemetry sinka
 
-    def get_capability_guard() -> Any | None:
+    def get_capability_guard() -> CapabilityGuard | None:
         return None
 
 
@@ -56,15 +60,23 @@ except Exception:  # pragma: no cover
     resolve_runtime_cloud_client = None  # type: ignore
 
 try:  # pragma: no cover - magazyn sekretów nie jest wymagany w trybie demo
-    from bot_core.security import SecretManager, create_default_secret_storage, SecretStorageError  # type: ignore
+    from bot_core.security import (
+        SecretManager,
+        create_default_secret_storage,
+        SecretStorageError as _SecretStorageError,
+    )
 except Exception:  # pragma: no cover
     SecretManager = None  # type: ignore
 
     def create_default_secret_storage(*_args: object, **_kwargs: object) -> None:
         return None
 
-    class SecretStorageError(Exception):  # type: ignore[override]
+    class _UnavailableSecretStorageError(Exception):
         """Fallback gdy biblioteka bezpieczeństwa nie jest dostępna."""
+
+    SecretStorageError: type[Exception] = _UnavailableSecretStorageError
+else:
+    SecretStorageError = _SecretStorageError
 
 
 try:  # pragma: no cover - gRPC jest opcjonalny
@@ -79,7 +91,7 @@ except Exception:  # pragma: no cover - fallback gdy brak protobuf
     timestamp_pb2 = None  # type: ignore[assignment]
 
 
-def _resolve_runtime_config_path() -> Path | None:
+def _resolve_runtime_config_path() -> Path:
     candidates = (
         os.environ.get("BOT_CORE_UI_RUNTIME_CONFIG_PATH"),
         os.environ.get("BOT_CORE_RUNTIME_CONFIG_PATH"),
@@ -134,7 +146,8 @@ def _select_feed_alert_environment(runtime_config: Any, core_config: Any) -> str
 
     environments = getattr(core_config, "environments", {}) or {}
     if isinstance(environments, Mapping) and len(environments) == 1:
-        return next(iter(environments))
+        default_environment = next(iter(environments))
+        return default_environment if isinstance(default_environment, str) else None
 
     return None
 
@@ -518,8 +531,12 @@ def _build_cloud_alert_channel(
     return _CloudAlertChannel(selection, environment=environment_label)
 
 
-def _require_observability_module(message: str) -> None:
-    guard = get_capability_guard()
+def _require_observability_module(
+    message: str, capability_guard: CapabilityGuard | None | EllipsisType
+) -> None:
+    guard = (
+        get_capability_guard() if isinstance(capability_guard, EllipsisType) else capability_guard
+    )
     if guard is None:
         return
     guard.require_module("observability_ui", message=message)
@@ -641,6 +658,45 @@ def _normalize_risk_profile(metadata: Mapping[str, Any] | None) -> dict[str, Any
     return {str(key): _normalize(val) for key, val in metadata.items()}
 
 
+class UiTelemetryAlertOptions(TypedDict, total=False):
+    """Options shared by the bootstrap and CLI telemetry sink builders."""
+
+    jsonl_path: str | Path | None
+    enable_reduce_motion_alerts: bool
+    enable_overlay_alerts: bool
+    enable_jank_alerts: bool
+    enable_performance_alerts: bool
+    log_reduce_motion_events: bool
+    log_overlay_events: bool
+    log_jank_events: bool
+    log_performance_events: bool
+    reduce_motion_category: str
+    reduce_motion_severity_active: str
+    reduce_motion_severity_recovered: str
+    overlay_category: str
+    overlay_severity_exceeded: str
+    overlay_severity_recovered: str
+    overlay_critical_threshold: int | None
+    overlay_severity_critical: str
+    jank_category: str
+    jank_severity_spike: str
+    jank_severity_critical: str | None
+    jank_critical_over_ms: float | None
+    performance_category: str
+    performance_severity_warning: str
+    performance_severity_critical: str
+    performance_severity_recovered: str
+    performance_event_to_frame_warning_ms: float | int | None
+    performance_event_to_frame_critical_ms: float | int | None
+    cpu_utilization_warning_percent: float | int | None
+    cpu_utilization_critical_percent: float | int | None
+    gpu_utilization_warning_percent: float | int | None
+    gpu_utilization_critical_percent: float | int | None
+    ram_usage_warning_megabytes: float | int | None
+    ram_usage_critical_megabytes: float | int | None
+    risk_profile: Mapping[str, object] | None
+
+
 class UiTelemetryAlertSink:
     """Analizuje snapshoty UI i wysyła alerty o spadku FPS / nakładkach / janku."""
 
@@ -712,9 +768,11 @@ class UiTelemetryAlertSink:
         ram_usage_warning_megabytes: float | int | None = None,
         ram_usage_critical_megabytes: float | int | None = None,
         risk_profile: Mapping[str, Any] | None = None,
+        capability_guard: CapabilityGuard | None | EllipsisType = ...,
     ) -> None:
         _require_observability_module(
             "Moduł Observability UI jest wymagany do aktywacji alertów telemetrii UI.",
+            capability_guard,
         )
         self._router = router
         self._jsonl_path = Path(jsonl_path) if jsonl_path else DEFAULT_UI_ALERTS_JSONL_PATH
@@ -1127,7 +1185,7 @@ class UiTelemetryAlertSink:
                 self._reduce_motion_incident_last_severity = None
             elif self._reduce_motion_incident_started_monotonic is None:
                 self._reduce_motion_incident_started_monotonic = time.monotonic()
-                started_wallclock = datetime.now(timezone.utc)
+                started_wallclock: datetime | None = datetime.now(timezone.utc)
                 self._reduce_motion_incident_started_wallclock = started_wallclock
                 started_iso = _timestamp_to_iso(snapshot)
                 if started_iso is None:
@@ -1441,11 +1499,11 @@ class UiTelemetryAlertSink:
         backlog_after_raw = payload.get("retry_backlog_after_flush")
         backlog_before_raw = payload.get("retry_backlog_before_send")
         try:
-            backlog_after = int(backlog_after_raw)
+            backlog_after = int(backlog_after_raw) if backlog_after_raw is not None else None
         except (TypeError, ValueError):
             backlog_after = None
         try:
-            backlog_before = int(backlog_before_raw)
+            backlog_before = int(backlog_before_raw) if backlog_before_raw is not None else None
         except (TypeError, ValueError):
             backlog_before = None
 
@@ -2063,7 +2121,9 @@ class UiTelemetryAlertSink:
                 context["overlay_incident_duration_delta_seconds"] = f"{duration_delta:.3f}"
             if self._overlay_incident_started_iso:
                 context["overlay_incident_started_at"] = self._overlay_incident_started_iso
-            context["overlay_incident_recovered_at"] = _datetime_to_iso(now_wallclock)
+            recovered_at = _datetime_to_iso(now_wallclock)
+            if recovered_at is not None:
+                context["overlay_incident_recovered_at"] = recovered_at
             if self._overlay_incident_realert_delta:
                 context["overlay_incident_realert_delta"] = str(
                     self._overlay_incident_realert_delta
@@ -2123,7 +2183,7 @@ class UiTelemetryAlertSink:
         frame_ms_raw = payload.get("frame_ms")
         threshold_raw = payload.get("threshold_ms")
         try:
-            frame_ms = float(frame_ms_raw)
+            frame_ms = float(frame_ms_raw) if frame_ms_raw is not None else 0.0
         except (TypeError, ValueError):
             frame_ms = 0.0
         try:

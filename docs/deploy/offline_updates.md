@@ -35,7 +35,7 @@ konieczności łączenia się z serwerami zewnętrznymi.
    * `--version` – wersja wyświetlana w UI.
    * `--fingerprint` – opcjonalne powiązanie z konkretnym urządzeniem.
    * `--metadata` – lista par `klucz=wartość` dodawanych do manifestu.
-   * `--signing-key` lub `--signing-key-file` – klucz HMAC wykorzystywany do
+   * `--signing-key-stdin` lub `--signing-key-file` – klucz HMAC wykorzystywany do
      podpisania manifestu (`bot_core.security.signing`).
    * `--signing-key-id` – identyfikator klucza zapisywany w podpisie.
 
@@ -48,7 +48,8 @@ konieczności łączenia się z serwerami zewnętrznymi.
 2. W menu ustawień otwórz dialog **Aktualizacja offline (.dudzianpkg)**.
 3. Wskaż plik pakietu oraz – jeżeli to wymagane – wprowadź klucz podpisu HMAC.
 4. Kliknij **Importuj**. Kontroler `OfflineUpdateController` zweryfikuje podpis,
-   fingerprint oraz sumy kontrolne, a następnie rozpakowuje pakiet do katalogu
+   gdy operator poda klucz, oraz sprawdzi skonfigurowany fingerprint i sumy kontrolne.
+   Następnie opublikuje pakiet w katalogu
    `var/updates/packages/<id>-<version>`.
 5. Po poprawnym imporcie w panelu aktualizacji pojawi się informacja o nowym
    pakiecie, a logi trafią do katalogu `logs/ui/updates/offline_update.log`
@@ -65,9 +66,10 @@ konieczności łączenia się z serwerami zewnętrznymi.
 
 ## Dodatkowe wskazówki bezpieczeństwa
 
-* Pakiet zostanie odrzucony, jeżeli fingerprint z manifestu różni się od
-  oczekiwanego wartości urządzenia lub podpis kryptograficzny jest nieprawidłowy.
-* Wygenerowany manifest zapisywany jest w katalogu docelowym wraz z sumą
-  kontrolną artefaktów, dzięki czemu moduły C++ (OfflineUpdateManager) mogą
-  korzystać z dotychczasowych mechanizmów walidacji.
+* Pakiet zostanie odrzucony, jeśli przy skonfigurowanym oczekiwaniu fingerprint jest
+  nieobecny, pusty lub niezgodny. Przy podanym kluczu wymagany jest poprawny podpis.
+  Tryb bez klucza zakłada zaufanie do źródła pakietu i sprawdza inwentarz oraz sumy.
+* Natywna instalacja Qt ponownie weryfikuje podpis i inwentarz przy użyciu
+  osobno skonfigurowanego zaufanego pliku klucza. Szczegóły opisuje
+  [format pakietów i konfiguracja Qt](../offline_update_format.md).
 

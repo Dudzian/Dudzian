@@ -85,6 +85,7 @@ def python_stub_targets(
     base = Path(proto_file).stem + "_pb2"
     return (
         directory / f"{base}.py",
+        directory / f"{base}.pyi",
         directory / f"{base}_grpc.py",
     )
 
@@ -106,7 +107,7 @@ def _run_command(cmd: list[str], dry_run: bool) -> None:
     if dry_run:
         print("DRY-RUN:", " ".join(cmd))
         return
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
 
 
 def _ensure_dependency(module: str, package: str) -> None:
@@ -150,6 +151,7 @@ def _generate_python_stubs(args: argparse.Namespace) -> None:
     cmd.extend(
         [
             f"--python_out={output_dir}",
+            f"--pyi_out={output_dir}",
             f"--grpc_python_out={output_dir}",
             str(proto_file),
         ]

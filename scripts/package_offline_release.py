@@ -7,13 +7,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from core.update.installer import create_release_archive, verify_release_archive
-from scripts._cli_common import parse_signing_key
+from scripts._offline_update_cli import (
+    OfflineUpdateParser,
+    add_release_key_options,
+    read_release_key,
+)
 
 
-def _write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+def _write_manifest(path: Path, manifest: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -21,7 +25,7 @@ def _write_manifest(path: Path, manifest: dict[str, Any]) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = OfflineUpdateParser(description=__doc__)
     parser.add_argument(
         "--version", required=True, help="Wersja release'u umieszczona w manifescie"
     )
@@ -32,7 +36,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strategies-dir", default="data/strategies", help="Katalog ze strategiami"
     )
-    parser.add_argument("--signing-key", help="Klucz HMAC (KEY_ID=SECRET) do podpisania manifestu")
+    add_release_key_options(parser)
     parser.add_argument(
         "--manifest-output",
         help="Opcjonalny plik na wygenerowany manifest (domyślnie tylko stdout)",
@@ -49,7 +53,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    key_id, key = parse_signing_key(args.signing_key)
+    key_id, key = read_release_key(args)
     archive_path = Path(args.output)
     archive = create_release_archive(
         version=args.version,

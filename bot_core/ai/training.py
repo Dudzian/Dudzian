@@ -21,7 +21,7 @@ from typing import (
 
 import numpy as np
 
-from ._license import ensure_ai_signals_enabled
+from ._license import ensure_ai_signals_enabled, resolve_ai_capability_guard
 from .backends import is_backend_available, require_backend
 from .feature_engineering import FeatureDataset
 from .meta import MetaClassifierModel, build_meta_labeling_payload, train_meta_classifier
@@ -39,6 +39,7 @@ from .validation import (
 
 if TYPE_CHECKING:  # pragma: no cover - tylko dla statycznego typowania
     import lightgbm as lgb
+    from bot_core.security.guards import CapabilityGuardInput
 
     from .scheduler import RetrainingScheduler, WalkForwardResult, WalkForwardValidator
 
@@ -92,10 +93,14 @@ class ExternalModelAdapter:
 _EXTERNAL_ADAPTERS: dict[str, ExternalModelAdapter] = {}
 
 
-def register_external_model_adapter(adapter: ExternalModelAdapter) -> None:
+def register_external_model_adapter(
+    adapter: ExternalModelAdapter,
+    *,
+    capability_guard: CapabilityGuardInput = ...,
+) -> None:
     """Rejestruje adapter modelu zewnętrznego."""
 
-    ensure_ai_signals_enabled("rejestracji adapterów modeli AI")
+    ensure_ai_signals_enabled("rejestracji adapterów modeli AI", capability_guard=capability_guard)
     backend = adapter.backend.lower()
     _EXTERNAL_ADAPTERS[backend] = ExternalModelAdapter(
         backend=backend,
@@ -104,16 +109,18 @@ def register_external_model_adapter(adapter: ExternalModelAdapter) -> None:
     )
 
 
-def ensure_external_adapters_initialized() -> None:
+def ensure_external_adapters_initialized(*, capability_guard: CapabilityGuardInput = ...) -> None:
     """Rejestruje domyślne adaptery modeli zewnętrznych, jeśli jeszcze nie istnieją."""
 
-    _ensure_default_external_adapters()
+    _ensure_default_external_adapters(capability_guard)
 
 
-def get_external_model_adapter(name: str) -> ExternalModelAdapter:
+def get_external_model_adapter(
+    name: str, *, capability_guard: CapabilityGuardInput = ...
+) -> ExternalModelAdapter:
     """Zwraca adapter dla wskazanego backendu."""
 
-    ensure_external_adapters_initialized()
+    ensure_external_adapters_initialized(capability_guard=capability_guard)
     backend = name.lower()
     if backend not in _EXTERNAL_ADAPTERS:
         raise KeyError(f"Brak adaptera dla backendu '{name}'")
@@ -369,9 +376,11 @@ class ModelTrainer:
         test_split: float = 0.0,
         backend: str = "builtin",
         adapter_options: Mapping[str, object] | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
-        ensure_ai_signals_enabled("trenowania modeli AI")
-        ensure_external_adapters_initialized()
+        self._capability_guard = resolve_ai_capability_guard(capability_guard)
+        ensure_ai_signals_enabled("trenowania modeli AI", capability_guard=self._capability_guard)
+        ensure_external_adapters_initialized(capability_guard=self._capability_guard)
         if not 0.0 <= validation_split < 1.0:
             raise ValueError("validation_split musi zawierać się w przedziale [0, 1)")
         if not 0.0 <= test_split < 1.0:
@@ -575,7 +584,7 @@ class ModelTrainer:
         test_rows: int,
         decision_journal_entry_id: str | None,
     ) -> ModelArtifact:
-        adapter = get_external_model_adapter(self.backend)
+        adapter = get_external_model_adapter(self.backend, capability_guard=self._capability_guard)
         context = ExternalTrainingContext(
             feature_names=feature_names,
             scalers=scalers,
@@ -839,7 +848,7 @@ class ModelTrainer:
             )
             return model
 
-        adapter = get_external_model_adapter(self.backend)
+        adapter = get_external_model_adapter(self.backend, capability_guard=self._capability_guard)
         context = ExternalTrainingContext(
             feature_names=feature_names,
             scalers=scalers,
@@ -938,7 +947,7 @@ class ModelTrainer:
             )
             return model
 
-        adapter = get_external_model_adapter(self.backend)
+        adapter = get_external_model_adapter(self.backend, capability_guard=self._capability_guard)
         context = ExternalTrainingContext(
             feature_names=feature_names,
             scalers=scalers,
@@ -1561,14 +1570,15 @@ class WalkForwardTrainingCoordinator:
         return timestamp.strftime("%Y%m%dT%H%M%S%fZ")
 
 
-def _ensure_default_external_adapters() -> None:
+def _ensure_default_external_adapters(capability_guard: CapabilityGuardInput) -> None:
     if "linear" not in _EXTERNAL_ADAPTERS:
         register_external_model_adapter(
             ExternalModelAdapter(
                 backend="linear",
                 train=_linear_adapter_train,
                 load=_linear_adapter_load,
-            )
+            ),
+            capability_guard=capability_guard,
         )
     if "pytorch" not in _EXTERNAL_ADAPTERS:
         register_external_model_adapter(
@@ -1576,7 +1586,8 @@ def _ensure_default_external_adapters() -> None:
                 backend="pytorch",
                 train=_linear_adapter_train,
                 load=_linear_adapter_load,
-            )
+            ),
+            capability_guard=capability_guard,
         )
     if "lightgbm" not in _EXTERNAL_ADAPTERS:
         if not is_backend_available("lightgbm"):
@@ -1588,7 +1599,8 @@ def _ensure_default_external_adapters() -> None:
                 backend="lightgbm",
                 train=_lightgbm_adapter_train,
                 load=_lightgbm_adapter_load,
-            )
+            ),
+            capability_guard=capability_guard,
         )
 
 

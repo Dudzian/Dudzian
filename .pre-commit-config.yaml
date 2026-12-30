@@ -18,6 +18,7 @@ repos:
         additional_dependencies:
           - types-PyYAML
           - types-defusedxml==0.7.0.20240218
+          - types-protobuf==5.29.1.20250403
           - types-requests
           - grpcio>=1.62
           - protobuf>=4.24

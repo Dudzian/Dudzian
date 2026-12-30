@@ -109,7 +109,7 @@ jobs:
           include-hidden-files: true
 
   linux-evidence-contract:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     steps:
@@ -317,7 +317,7 @@ jobs:
 
   stage9-v5d1-static-contract:
     name: Stage 9 V5d1 static contracts
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     timeout-minutes: 15
@@ -403,7 +403,7 @@ jobs:
 
   stage9-v5d4-static-environment:
     name: Stage 9 V5d4 — statyczne przygotowanie środowiska
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     timeout-minutes: 15
@@ -452,7 +452,7 @@ jobs:
 
   stage9-v5d5-shared-wheel-members:
     name: Stage 9 V5d5 — współdzielone pliki wheels (${{ matrix.os }})
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ${{ matrix.os }}
     permissions: {contents: read}
     timeout-minutes: 15
@@ -551,7 +551,7 @@ jobs:
   stage9-v5d5-shared-wheel-coverage:
     name: Stage 9 V5d5 — łączne pokrycie Windows, macOS i Linux
     needs: stage9-v5d5-shared-wheel-members
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     permissions: {contents: read, actions: read}
     timeout-minutes: 10
@@ -790,7 +790,7 @@ jobs:
           --linux-replay-ledger "$RUNNER_TEMP/linux-evidence-consumed.sqlite"
 
   core-linux:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-latest
     steps: &core_steps
       - uses: actions/checkout@v7
@@ -805,17 +805,17 @@ jobs:
           path: core-${{ runner.os }}.json
 
   core-windows:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: windows-latest
     steps: *core_steps
 
   core-macos:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: macos-latest
     steps: *core_steps
 
   windows-deployment-contract:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -840,7 +840,7 @@ jobs:
         run: ./deployment/windows_ownership_json_regression.ps1
 
   windows-deployment-integration:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: windows-latest
     needs: windows-deployment-contract
     steps:
@@ -898,7 +898,7 @@ jobs:
           path: windows-scm-evidence.json
 
   windows-clean-install-integration:
-    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: windows-latest
     needs: [windows-deployment-contract, windows-deployment-integration]
     steps:
@@ -1059,8 +1059,7 @@ jobs:
             stage10/windows-stage10-transcript.log
 
   linux-deployment-integration:
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true))
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true)) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-latest
     needs: [core-linux, core-windows, core-macos]
     steps:
@@ -1110,8 +1109,7 @@ jobs:
 
   macos-deployment-integration:
     name: macOS deployment compatibility (production deferred)
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (github.event_name == 'pull_request' || inputs.run_stage10 == true)
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (github.event_name == 'pull_request' || inputs.run_stage10 == true) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -1127,8 +1125,7 @@ jobs:
           tests/deployment/test_platform_evidence.py tests/deployment/test_core_test_plan.py
 
   windows-release-gate:
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true))
+    if: (github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && (always() && (github.event_name == 'pull_request' || inputs.run_stage10 == true)) && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: windows-latest
     needs:
       - core-linux

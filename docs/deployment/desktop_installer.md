@@ -33,11 +33,12 @@ pip install -r deploy/packaging/requirements-desktop.txt
    python scripts/build_desktop_installer.py \
        --build-dir build/ui \
        --platform linux \
-       --signing-key $(cat secrets/updater_hmac.key)
+       --signing-key-stdin < /chroniony/updater_hmac.key
    ```
    Dostępne opcje:
    * `--reports` – katalog z raportami, które mają zostać dołączone do paczki (domyślnie `var/reports`).
  * `--updater-script` – alternatywny entrypoint updatera (domyślnie `python scripts/desktop_updater.py`).
+ * `--signing-key-stdin` – klucz HMAC z chronionego, przekierowanego wejścia.
   * `--output` – katalog wynikowy (domyślnie `var/dist/desktop`).
 
 3. Skrypt tworzy strukturę `bot_trading_shell/` zawierającą:
@@ -77,9 +78,46 @@ co umożliwia wczesne wykrycie problemów z uploadem lub podpisami.
 
 ## Aktualizacje w terenie
 
-`desktop_updater.py` weryfikuje podpis HMAC (`--key`) i wypakowuje archiwum aktualizacji
-w docelowym katalogu. Manifest aktualizacji jest kopiowany do `update_manifest.json`,
-co umożliwia szybkie potwierdzenie wersji u klienta.
+`desktop_updater.py` weryfikuje podpis HMAC, przygotowuje nakładkę plików poza
+aktywnym katalogiem i dopiero wtedy podmienia katalog aplikacji. Pliki spoza
+archiwum są zachowywane. Wersję można sprawdzić w `update_manifest.json`.
+
+Podpis aktualizacji w wersji 2 obejmuje SHA-256 i rozmiar archiwum oraz SHA-256
+dokładnych bajtów zewnętrznego manifestu. Nie zależy od ścieżki dystrybucji.
+Przygotuj podpis przez `python -m scripts.sign_desktop_update --archive update.zip
+--manifest manifest.json --signature update.sig --key-file /chroniony/klucz`.
+Przekaż te same trzy pliki updaterowi. Zmiana choćby formatowania manifestu
+wymaga nowego podpisu. Wcześniejsze podpisy obejmujące wyłącznie metadane
+są odrzucane i wymagają ponownego wygenerowania; nie ma trybu zgodności, który
+pomija weryfikację treści. Podpis binarki updatera z `build_desktop_installer`
+jest osobnym artefaktem i nie zastępuje podpisu archiwum aktualizacji.
+
+Klucz do weryfikacji przekaż przez przekierowane wejście standardowe. Podaj ścieżkę
+do pliku chronionego przez uprawnienia operatora, poza katalogami paczki.
+
+```bash
+python -m scripts.desktop_updater --archive update.zip --manifest manifest.json \
+  --signature update.sig --target /ścieżka/do/instalacji --key-stdin < /chroniony/klucz
+```
+
+ZIP, manifest i podpis muszą być zwykłymi plikami. Podaj bezpośrednie ścieżki
+bez dowiązań w katalogach nadrzędnych. Na Windows użyj ścieżki z literą dysku,
+bez punktów ponownej analizy (reparse points) i alternatywnych strumieni danych.
+Updater weryfikuje podpis v2 i rozpakowuje tę samą prywatną kopię ZIP.
+
+
+Na Windows przekaż plik przez przekierowanie wejścia standardowego procesu, np.
+`Start-Process -RedirectStandardInput`. Konsola i nieprawidłowe dane klucza są odrzucane.
+Przed aktualizacją zamknij aplikację i programy zapisujące w jej katalogu. Na Windows
+uruchom updater i ustaw katalog roboczy poza instalacją. Otwarte pliki mogą
+uniemożliwić podmianę lub przywrócenie poprzedniej wersji.
+
+`--backup` zapisuje ZIP poprzedniej wersji poza katalogiem instalacji. Jeśli
+katalog zawiera dowiązania, wykonanie kopii ZIP kończy się odmową przed publikacją.
+Przy błędzie podmiany updater próbuje przywrócić poprzednią wersję również bez
+`--backup`. Jeśli odtworzenie zawiedzie, komunikat wskazuje zachowaną kopię.
+Czytelnicy mogą zobaczyć stan przejściowy podczas podmiany. Zachowanie po
+fizycznej utracie zasilania wymaga osobnej kwalifikacji.
 
 ## Dokumentacja użytkownika
 

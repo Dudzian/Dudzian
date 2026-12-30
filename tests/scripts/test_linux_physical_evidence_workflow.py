@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import base64
+from email.message import Message
 import gzip
 import io
 import json
@@ -197,6 +198,7 @@ def test_transport_rejects_missing_duplicate_stale_and_unapproved_artifacts(
         _zip(raw=b'{"status":NaN}'),
         _zip(raw=b"[]"),
     ],
+    ids=["invalid", "traversal", "extra", "nested", "oversize", "duplicate", "nan", "array"],
 )
 def test_transport_refuses_unbounded_or_ambiguous_archives(tmp_path: Path, payload: bytes) -> None:
     transport = Transport()
@@ -509,7 +511,7 @@ def test_http_boundary_bounds_bytes_and_hides_native_errors(monkeypatch) -> None
     [
         OSError("native sensitive detail"),
         TimeoutError("timeout"),
-        HTTPError("https://api.github.com/approved", 403, "denied", {}, None),
+        HTTPError("https://api.github.com/approved", 403, "denied", Message(), None),
     ],
 )
 def test_http_errors_refuse_without_echoing_sensitive_detail(monkeypatch, error) -> None:

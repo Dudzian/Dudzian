@@ -1062,6 +1062,8 @@ void Application::configureParser(QCommandLineParser& parser) const {
     // Licencje OEM
     parser.addOption({"license-storage", tr("Ścieżka zapisu aktywowanej licencji OEM"), tr("path"),
                       QStringLiteral("var/licenses/active/license.json")});
+    parser.addOption({"offline-update-key-file", tr("Zaufany plik klucza HMAC aktualizacji offline"), tr("path")});
+    parser.addOption({"offline-update-python", tr("Zaufany interpreter Pythona aktualizacji offline"), tr("path")});
     parser.addOption({"expected-fingerprint-path", tr("Ścieżka oczekiwanego fingerprintu OEM (JSON/tekst)"), tr("path"),
                       QString()});
     parser.addOption({"security-profiles-path", tr("Ścieżka profili użytkowników UI"), tr("path"), QString()});
@@ -1720,6 +1722,14 @@ bool Application::applyParser(const QCommandLineParser& parser) {
         }
 
         m_reportController->refresh();
+    }
+
+    if (m_updateManager && parser.isSet("offline-update-key-file") && parser.isSet("offline-update-python")) {
+        const QString updateKey = parser.value("offline-update-key-file").trimmed();
+        const QString updatePython = parser.value("offline-update-python").trimmed();
+        if (!updateKey.isEmpty() && !updatePython.isEmpty()) {
+            m_updateManager->setTrustedUpdateBackend(expandPath(updatePython), expandPath(updateKey));
+        }
     }
 
     applyUiSettingsCliOverrides(parser);

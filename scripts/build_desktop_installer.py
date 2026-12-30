@@ -11,6 +11,7 @@ from pathlib import Path
 
 from bot_core.security.signing import build_hmac_signature
 from scripts import generate_trading_stubs
+from scripts._desktop_update_cli import DesktopUpdateParser, read_hmac_key_stdin
 
 
 _LOGGER = logging.getLogger("desktop.installer")
@@ -43,7 +44,7 @@ def _run_pyinstaller(entrypoint: Path, workdir: Path, platform: str) -> Path:
         str(build_dir),
         str(entrypoint),
     ]
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
     extension = ".exe" if platform == "windows" else ""
     executable = dist_dir / entrypoint.stem / f"{entrypoint.stem}{extension}"
     if not executable.exists():
@@ -51,17 +52,17 @@ def _run_pyinstaller(entrypoint: Path, workdir: Path, platform: str) -> Path:
     return executable
 
 
-def _sign_updater(updater: Path, key: str, destination: Path) -> Path:
+def _sign_updater(updater: Path, key: bytes, destination: Path) -> Path:
     payload = {
         "path": str(updater.resolve()),
         "size": updater.stat().st_size,
     }
-    signature = build_hmac_signature(payload, key=key.encode("utf-8"))
+    signature = build_hmac_signature(payload, key=key)
     destination.write_text(signature["value"], encoding="utf-8")
     return destination
 
 
-def build_bundle(args: argparse.Namespace) -> Path:
+def build_bundle(args: argparse.Namespace, *, signing_key: bytes | None = None) -> Path:
     output_root = Path(args.output).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -102,14 +103,14 @@ def build_bundle(args: argparse.Namespace) -> Path:
     updater_dest = bundle_dir / updater_binary.name
     shutil.copy2(updater_binary, updater_dest)
 
-    if args.signing_key:
+    if signing_key is not None:
         signature_path = bundle_dir / f"{updater_binary.stem}.sig"
-        _sign_updater(updater_dest, args.signing_key, signature_path)
+        _sign_updater(updater_dest, signing_key, signature_path)
 
     manifest = {
         "bundle": binary_name,
         "updater": updater_dest.name,
-        "has_signature": bool(args.signing_key),
+        "has_signature": signing_key is not None,
     }
     (bundle_dir / "INSTALL_MANIFEST.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -124,7 +125,9 @@ def build_bundle(args: argparse.Namespace) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build OEM desktop installer bundle")
+    parser = DesktopUpdateParser(
+        description="Build OEM desktop installer bundle", allow_abbrev=False
+    )
     parser.add_argument(
         "--build-dir", required=True, help="Path to compiled Qt application (Release directory)"
     )
@@ -139,12 +142,17 @@ def main(argv: list[str] | None = None) -> int:
         default="scripts/desktop_updater.py",
         help="Updater entrypoint for PyInstaller",
     )
-    parser.add_argument("--signing-key", help="Secret used to sign the updater binary")
+    parser.add_argument(
+        "--signing-key-stdin",
+        action="store_true",
+        help="Read the updater signing key from redirected stdin",
+    )
     parser.add_argument("--platform", choices=["linux", "windows", "mac"], default="linux")
     args = parser.parse_args(argv)
+    signing_key = read_hmac_key_stdin() if args.signing_key_stdin else None
 
     try:
-        archive = build_bundle(args)
+        archive = build_bundle(args, signing_key=signing_key)
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"PyInstaller zakończył się błędem: {exc}") from exc
     except Exception as exc:  # pragma: no cover - CLI diagnostics

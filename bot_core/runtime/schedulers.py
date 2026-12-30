@@ -170,7 +170,7 @@ class _AutoRetrainJob:
             except Exception:  # pragma: no cover - journaling nie może blokować retrainingu
                 _LOGGER.exception("Nie udało się zapisać zdarzenia auto-retrain %s", self.name)
         artifacts = {result.spec.name: result.artifact_path for result in summary.models}
-        result = AutoRetrainResult(
+        outcome = AutoRetrainResult(
             profile_name=self.profile_name,
             timestamp=now,
             success=success,
@@ -178,9 +178,9 @@ class _AutoRetrainJob:
             metrics=dict(metrics),
             artifacts=artifacts,
         )
-        self.last_result = result
+        self.last_result = outcome
         self.next_run = now + timedelta(seconds=float(self.policy.interval_seconds))
-        return result
+        return outcome
 
 
 class AutoRetrainScheduler:

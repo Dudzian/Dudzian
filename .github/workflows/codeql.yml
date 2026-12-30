@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   analyze:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: CodeQL (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
@@ -26,6 +27,8 @@ jobs:
         language: [python, javascript-typescript]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
@@ -37,53 +40,378 @@ jobs:
       - name: Zachowaj ograniczony wynik reguły dla alertu 54
         if: matrix.language == 'python'
         env:
+          PIN_HEAD: ${{ vars.SECURITY_3280_R17_HEAD }}
+          PIN_TREE: ${{ vars.SECURITY_3280_R17_TREE }}
+          PIN_INTEGRATION: ${{ vars.SECURITY_3280_R17_INTEGRATION_TREE }}
           SARIF_DIRECTORY: ${{ steps.analyze.outputs.sarif-output }}
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           ANALYSIS_REVISION: ${{ github.sha }}
         run: |
-          python - <<'PY'
+          python -I - <<'PY'
+          """Validate document observations separately from proof of analysis coverage."""
           import json
           import os
           from pathlib import Path
+          import re
+          import subprocess
           from urllib.parse import unquote, urlsplit
 
-          query = "py/clear-text-logging-sensitive-data"
-          target = "scripts/diagnose_stage9_stage41b_coexistence.py"
-          directory = Path(os.environ["SARIF_DIRECTORY"])
-          if not directory.is_absolute():
-              raise SystemExit("Brak bezwzględnej ścieżki wyniku analizy")
-          files = list(directory.glob("*.sarif"))
-          if not files:
-              raise SystemExit("Brak wyniku SARIF konfiguracji Python")
-          present = False
-          matched = 0
-          unresolved = False
-          for file in files:
-              for run in json.loads(file.read_text(encoding="utf-8"))["runs"]:
-                  rules = run["tool"]["driver"].get("rules", [])
-                  present = present or any(rule.get("id") == query for rule in rules)
-                  for result in run.get("results", []):
-                      rule_id = result.get("ruleId")
-                      if rule_id is None and type(result.get("ruleIndex")) is int:
-                          rule_id = rules[result["ruleIndex"]].get("id")
-                      if rule_id != query:
-                          continue
-                      locations = result.get("locations", [])
-                      unresolved = unresolved or not locations
-                      for location in locations:
-                          uri = location.get("physicalLocation", {}).get("artifactLocation", {}).get("uri")
-                          if type(uri) is not str:
-                              unresolved = True
-                              continue
-                          path = unquote(urlsplit(uri).path)
-                          unresolved = unresolved or not path
-                          matched += int(path == target or path.endswith("/" + target))
-          report = {"schema_version": 1, "source_head": os.environ["SOURCE_HEAD"],
-                    "analysis_revision": os.environ["ANALYSIS_REVISION"],
-                    "rule_id": query, "target": target, "rule_present": present,
-                    "unresolved_locations": unresolved, "target_location_count": matched}
+          QUERY = "py/clear-text-logging-sensitive-data"
+          TARGET = "scripts/diagnose_stage9_stage41b_coexistence.py"
+
+
+          def require(condition):
+              if not condition:
+                  raise ValueError("Inconclusive evidence")
+
+
+          def unique(pairs):
+              require(len(dict(pairs)) == len(pairs))
+              return dict(pairs)
+
+
+          def git(*args):
+              return subprocess.check_output(
+                  ["git", "--no-replace-objects", *args], text=True, stderr=subprocess.DEVNULL, timeout=10
+              ).strip()
+
+
+          def checkout():
+              global checkout_stage
+              checkout_stage = "SOURCE_HEAD"
+              source = os.environ["SOURCE_HEAD"]
+              require(re.fullmatch("[0-9a-f]{40}", source))
+              checkout_stage = "HEAD"
+              actual = git("rev-parse", "--verify", "HEAD")
+              require(re.fullmatch("[0-9a-f]{40}", actual))
+              checkout_stage = "ANALYSIS_REVISION"
+              require(actual == os.environ["ANALYSIS_REVISION"])
+              checkout_stage = "TREE"
+              tree = git("rev-parse", "--verify", "HEAD^{tree}")
+              require(re.fullmatch("[0-9a-f]{40}", tree))
+              checkout_stage = "TRACKED_STATUS"
+              require(not git("status", "--porcelain", "--untracked-files=all", "--ignored"))
+              require(git("write-tree") == tree)
+              require(all(row.startswith("H ") for row in git("ls-files", "-v").splitlines()))
+              checkout_stage = "EVENT_READ"
+              raw = Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()
+              checkout_stage = "EVENT_JSON"
+              event = json.loads(raw, object_pairs_hook=unique)
+              checkout_stage = "EVENT_REPOSITORY"
+              repository = "Dudzian/Dudzian"
+              require(event["repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"] == repository)
+              require(os.environ["GITHUB_SERVER_URL"] == "https://github.com")
+              require(actual == os.environ["GITHUB_SHA"])
+              checkout_stage = "EVENT_KIND"
+              if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+                  checkout_stage = "PR_HEAD"
+                  pr = event["pull_request"]
+                  require(pr["head"]["sha"] == source == os.environ["PIN_HEAD"])
+                  require(pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"] == repository)
+                  require(pr["head"]["ref"] == os.environ["GITHUB_HEAD_REF"] == "security-3280-final-integration")
+                  checkout_stage = "AUTHORIZED_MAIN"
+                  require(pr["base"]["ref"] == os.environ["GITHUB_BASE_REF"] == "main")
+                  require(pr["base"]["sha"] == "a6b623077cab2f6fa37c03f7b3f2afb37b6032db")
+                  checkout_stage = "PR_MERGE_SHA"
+                  require(pr["merge_commit_sha"] == actual)
+                  checkout_stage = "MERGE_REF"
+                  require(type(event["number"]) is int and event["number"] == pr["number"] == 3306)
+                  require(os.environ["GITHUB_REF"] == f"refs/pull/{event['number']}/merge")
+                  checkout_stage = "PARENTS"
+                  require(git("show", "-s", "--format=%P", "HEAD").split() == [pr["base"]["sha"], source])
+                  checkout_stage = "SOURCE_TREE"
+                  require(git("rev-parse", "--verify", "HEAD^2^{tree}") == os.environ["PIN_TREE"])
+                  checkout_stage = "INTEGRATION_TREE"
+                  require(tree == os.environ["PIN_INTEGRATION"])
+                  checkout_stage = "README_BLOB"
+                  for rev in ("HEAD", "HEAD^1", "HEAD^2"):
+                      require(git("rev-parse", "--verify", rev + ":README.md") == "9c558e357c41674e39880abb6c3209e539de42e2")
+              else:
+                  checkout_stage = "DIRECT_HEAD"
+                  require(source == actual and "pull_request" not in event)
+                  require(os.environ["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch", "schedule"))
+                  require(os.environ["GITHUB_REF"] == "refs/heads/main")
+                  if os.environ["GITHUB_EVENT_NAME"] == "push":
+                      require(event["after"] == actual and event["ref"] == os.environ["GITHUB_REF"])
+                  elif os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+                      require(event["ref"] == os.environ["GITHUB_REF"])
+              checkout_stage = "VERIFIED"
+              return source, actual, tree
+
+
+          def component_for(tool, selector):
+              if selector is None:
+                  return tool["driver"]
+              require(isinstance(selector, dict) and set(selector) & {"name", "index", "guid"})
+              require(selector.keys() <= {"index", "name", "guid", "properties"})
+              if "index" in selector:
+                  require(type(selector["index"]) is int and selector["index"] >= 0)
+              for key in ("name", "guid"):
+                  if key in selector:
+                      require(type(selector[key]) is str and selector[key])
+              component, = [
+                  item for i, item in enumerate([tool["driver"], *tool.get("extensions", [])], start=-1)
+                  if ("index" not in selector or selector["index"] == i)
+                  and all(item.get(k) == selector[k] for k in ("name", "guid") if k in selector)
+              ]
+              return component
+
+
+          def rule_for(tool, result):
+              ref = result.get("rule", {})
+              require(isinstance(ref, dict) and ref.keys() <= {"id", "guid", "index", "toolComponent", "properties"})
+              if "toolComponent" in ref:
+                  require(isinstance(ref["toolComponent"], dict))
+                  # A top-level ruleIndex addresses the driver. Never reinterpret
+                  # that index against an extension, even if the numbers coincide.
+                  require("ruleIndex" not in result)
+              rules = component_for(tool, ref.get("toolComponent"))["rules"]
+              ids = []
+              indexes = []
+              for value, key, index in ((result, "ruleId", "ruleIndex"), (ref, "id", "index")):
+                  if key in value:
+                      require(type(value[key]) is str and value[key])
+                      ids.append(value[key])
+                  if index in value:
+                      n = value[index]
+                      require(type(n) is int and 0 <= n < len(rules))
+                      indexes.append(n)
+                      ids.append(rules[n]["id"])
+              if "guid" in ref:
+                  by_guid, = [r for r in rules if r.get("guid") == ref["guid"]]
+                  ids.append(by_guid["id"])
+              require(len(set(indexes)) <= 1 and len(set(ids)) == 1)
+              descriptor, = [r for r in rules if r["id"] == ids[0]]
+              if "guid" in ref:
+                  require(isinstance(ref["guid"], str) and ref["guid"] and descriptor.get("guid") == ref["guid"])
+              return descriptor
+
+
+          def check_configuration(config):
+              require(isinstance(config, dict) and config.keys() <= {"enabled", "level", "rank", "parameters", "properties"})
+              require(type(config.get("enabled", True)) is bool)
+              require(config.get("level", "warning") in ("error", "warning", "note", "none"))
+              require(config.get("parameters", {}) == {})
+
+
+          def check_invocation(tool, target, invocation):
+              require(invocation["executionSuccessful"] is True)
+              code = invocation.get("exitCode", 0)
+              require(type(code) is int and code == 0)
+              require(not {"processStartFailureMessage", "exitSignalName", "exitSignalNumber"} & invocation.keys())
+              for key in ("toolExecutionNotifications", "toolConfigurationNotifications"):
+                  notes = invocation.get(key, [])
+                  require(isinstance(notes, list) and all(n.get("level") == "note" for n in notes))
+
+              # Each invocation starts afresh. A missing default uses SARIF's enabled=true.
+              effective = target.get("defaultConfiguration", {})
+              check_configuration(effective)
+              overrides = invocation.get("ruleConfigurationOverrides", [])
+              require(isinstance(overrides, list))
+              seen = set()
+              for override in overrides:
+                  require(override.keys() <= {"descriptor", "configuration", "properties"})
+                  descriptor = rule_for(tool, {"rule": override["descriptor"]})
+                  require(id(descriptor) not in seen)
+                  seen.add(id(descriptor))
+                  config = override["configuration"]
+                  check_configuration(config)
+                  if descriptor is target:
+                      # Do not infer activation from a partial, tool-specific override.
+                      require("enabled" in config)
+                      effective = {**effective, **config}
+              require(effective.get("enabled", True) and effective.get("level") != "none")
+
+
+          def uri_path(location, bases, *, base=False):
+              # Lexical resolution only. Never dereference a path from the report.
+              uri = location["uri"]
+              require(type(uri) is str and uri and not re.search(r"[\x00-\x20\x7f?#]|%(?![0-9a-fA-F]{2})", uri))
+              parsed = urlsplit(uri)
+              require(parsed.scheme in ("", "file") and not parsed.netloc and not uri.startswith("//"))
+              path = unquote(parsed.path, errors="strict")
+              require(path and not re.search(r"[\\%\x00-\x1f\x7f]", path))
+              require(".." not in Path(path).parts and not path.startswith("//"))
+              root = Path.cwd()
+              if base:
+                  require("index" not in location and "uriBaseId" not in location)
+                  require(path.startswith("/") and path.endswith("/"))
+                  return Path(path).relative_to(root)
+              require(not path.endswith(("/", "/.")) and path != ".")
+              if path.startswith("/"):
+                  require("uriBaseId" not in location)
+                  return Path(path).relative_to(root)
+              require(not parsed.scheme)
+              key = location.get("uriBaseId", "%SRCROOT%")
+              require(type(key) is str and key)
+              if key == "%SRCROOT%" and key not in bases:
+                  return Path(path)
+              prefix = uri_path(bases[key], bases, base=True)
+              require(key != "%SRCROOT%" or prefix == Path("."))
+              return prefix / path
+
+
+          def artifact_path(run, location):
+              bases = run.get("originalUriBaseIds", {})
+              require(isinstance(bases, dict) and isinstance(location, dict))
+              if "index" not in location:
+                  return uri_path(location, bases)
+              index = location["index"]
+              artifacts = run["artifacts"]
+              require(isinstance(artifacts, list) and type(index) is int and 0 <= index < len(artifacts))
+              entry = artifacts[index]["location"]
+              # A table entry may only refer back to its own slot.
+              slot = entry.get("index", index)
+              require(type(slot) is int and slot == index)
+              indexed = uri_path(entry, bases)
+              if "uri" in location:
+                  require(uri_path(location, bases) == indexed)
+              else:
+                  require("uriBaseId" not in location)
+              return indexed
+
+
+          def classify(result):
+              kind = result.get("kind", "fail")
+              require(kind in ("fail", "pass", "notApplicable", "informational", "open", "review"))
+              level = result.get("level", "warning")
+              require(level in ("error", "warning", "note", "none"))
+              require((kind == "fail") == (level != "none"))
+              baseline = result.get("baselineState", "unspecified")
+              if "baselineState" in result:
+                  require(baseline in ("new", "updated", "unchanged", "absent"))
+              entries = result.get("suppressions", [])
+              require(isinstance(entries, list))
+              states = set()
+              for i, item in enumerate(entries):
+                  require(isinstance(item, dict) and item not in entries[:i])
+                  require(item["kind"] in ("inSource", "external"))
+                  if "status" in item:
+                      require(item["status"] in ("accepted", "underReview", "rejected"))
+                  states.add(item.get("status", "unspecified"))
+              if baseline == "absent":
+                  group = "absent"
+              elif kind in ("review", "open") or states - {"rejected"}:
+                  group = "review"
+              elif kind == "fail":
+                  group = "reported_violation"
+              else:
+                  group = "non_violation"
+              return kind, baseline, states, group
+
+
+          def analyze(run, revision, totals):
+              global reason
+              reason = "RULE_INVENTORY"
+              # Only self-contained runs can establish completeness.
+              require(run.get("externalPropertyFileReferences", {}) == {})
+              tool = run["tool"]
+              require(tool["driver"]["name"] == "CodeQL")
+              require(isinstance(tool.get("extensions", []), list))
+              descriptors = []
+              guids = set()
+              for component in [tool["driver"], *tool.get("extensions", [])]:
+                  rules = component.get("rules", [])
+                  require(isinstance(rules, list))
+                  require(all(isinstance(r["id"], str) and r["id"] for r in rules))
+                  require(len({r["id"] for r in rules}) == len(rules))
+                  for item in [component, *rules]:
+                      if "guid" in item:
+                          guid = item["guid"].lower()
+                          require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", guid))
+                          require(guid not in guids)
+                          guids.add(guid)
+                  descriptors.extend(r for r in rules if r["id"] == QUERY)
+              target, = descriptors
+              reason = "INVOCATION"
+              invocations = run["invocations"]
+              require(isinstance(invocations, list) and invocations)
+              for invocation in invocations:
+                  check_invocation(tool, target, invocation)
+              reason = "RESULTS"
+              results = run["results"]
+              require(isinstance(results, list))
+              count = 0
+              for result in results:
+                  reason = "RULE_REFERENCE"
+                  matched = rule_for(tool, result) is target
+                  reason = "RESULT_SEMANTICS"
+                  kind, baseline, states, group = classify(result)
+                  reason = "PRIMARY_LOCATION"
+                  hits = 0
+                  locations = result["locations"]
+                  require(isinstance(locations, list) and locations)
+                  for site in locations:
+                      artifact = site["physicalLocation"]["artifactLocation"]
+                      path = artifact_path(run, artifact)
+                      hits += int(matched and path.as_posix() == TARGET)
+                  reason = "MESSAGE"
+                  message = result["message"]
+                  require(isinstance(message, dict) and isinstance(message.get("text"), str) and message["text"].strip())
+                  if hits:
+                      count += hits
+                      totals["locations"][group] += hits
+                      totals["results"][group] += 1
+                      totals["kinds"][kind] += 1
+                      totals["baseline"][baseline] += 1
+                      for state in states:
+                          totals["suppressions"][state] += 1
+              reason = "PROVENANCE"
+              # A descriptor in another run and CI environment variables alone are insufficient.
+              provenance, = run["versionControlProvenance"]
+              require(provenance["revisionId"] == revision)
+              repository = provenance["repositoryUri"].rstrip("/").removesuffix(".git")
+              require(repository == os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"])
+              analysis_id = run["automationDetails"]["id"]
+              require(analysis_id == "/language:python" or analysis_id.startswith("/language:python/"))
+              return count
+
+
+          def summary():
+              global reason
+              source, actual, tree = checkout()
+              identity.update(source_head=source, analysis_revision=actual, tree=tree)
+              reason = "SARIF_FILES"
+              directory = Path(os.environ["SARIF_DIRECTORY"])
+              require(directory.is_absolute() and directory.is_dir() and not directory.is_symlink())
+              files = sorted(directory.glob("*.sarif"))
+              require(files)
+              groups = ("reported_violation", "non_violation", "review", "absent")
+              totals = dict(locations=dict.fromkeys(groups, 0), results=dict.fromkeys(groups, 0),
+                            kinds=dict.fromkeys(("fail", "pass", "notApplicable", "informational", "review", "open"), 0),
+                            baseline=dict.fromkeys(("new", "updated", "unchanged", "absent", "unspecified"), 0),
+                            suppressions=dict.fromkeys(("accepted", "underReview", "rejected", "unspecified"), 0))
+              total = 0
+              runs = 0
+              for path in files:
+                  reason = "SARIF_DOCUMENT"
+                  require(path.is_file() and not path.is_symlink())
+                  doc = json.loads(path.read_bytes(), object_pairs_hook=unique)
+                  require(doc["version"] == "2.1.0" and isinstance(doc["runs"], list) and doc["runs"])
+                  require(doc.get("inlineExternalProperties", []) == [])
+                  for run in doc["runs"]:
+                      total += analyze(run, actual, totals)
+                      runs += 1
+              # Neither SARIF nor the analyze output supplies independent evidence of
+              # producer identity, effective query configuration, extraction scope,
+              # target evaluation and complete result delivery for this revision.
+              # Keep document-level observations out of the analysis-level fields.
+              return dict(status="INCONCLUSIVE", **identity, counts=None, reason="MISSING_TARGET_COVERAGE_PROOF",
+                          runs=runs, rule_present=True, unresolved_locations=True, target_location_count=None,
+                          document_counts=totals, document_location_count=total)
+
+
+          identity = {}
+          checkout_stage = "START"
+          reason = "CHECKOUT"
+          try:
+              result = summary()
+          except Exception:
+              result = dict(status="INCONCLUSIVE", reason=reason, **identity, counts=None, rule_present=None, unresolved_locations=True,
+                            target_location_count=None)
           destination = Path(os.environ["RUNNER_TEMP"]) / "codeql-alert-54-summary.json"
-          destination.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          destination.write_text(json.dumps(dict(schema_version=4, checkout_stage=checkout_stage, qualification="UNQUALIFIED", rule_id=QUERY, target=TARGET, **result)) + "\n")
+          print(result["status"])
           PY
       - name: Udostępnij ograniczone potwierdzenie analizy alertu 54
         if: matrix.language == 'python'

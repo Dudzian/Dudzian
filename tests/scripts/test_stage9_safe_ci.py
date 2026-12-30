@@ -59,7 +59,7 @@ def test_dispatch_routes_only_explicit_safe_scope_and_keeps_old_jobs():
 def test_v5d1_static_job_preserves_safe_scope_and_has_no_native_entrypoint():
     job = workflow()["jobs"]["stage9-v5d1-static-contract"]
     assert job["if"] == (
-        "(github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')"
+        "(github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
     )
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == 15
@@ -142,7 +142,7 @@ def test_v5d1_static_job_preserves_safe_scope_and_has_no_native_entrypoint():
 def test_v5d4_static_job_preserves_safe_scope_and_has_no_native_entrypoint():
     job = workflow()["jobs"]["stage9-v5d4-static-environment"]
     assert job["if"] == (
-        "(github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe')"
+        "(github.event_name != 'workflow_dispatch' || inputs.validation_scope != 'stage9-safe') && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'"
     )
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == 15

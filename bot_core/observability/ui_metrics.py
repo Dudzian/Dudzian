@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from bot_core.exchanges.streaming import export_long_poll_metrics_snapshot
 from bot_core.observability.metrics import (
@@ -17,7 +17,9 @@ from bot_core.observability.metrics import (
     get_global_metrics_registry,
 )
 from bot_core.observability._tag_utils import extract_tag
-from bot_core.security.guards import get_capability_guard
+
+if TYPE_CHECKING:
+    from bot_core.security.guards import CapabilityGuardInput
 
 try:  # pragma: no cover - optional dependency during unit tests
     from bot_core.runtime.metrics_alerts import UiTelemetryAlertSink
@@ -25,13 +27,6 @@ except Exception:  # pragma: no cover
     UiTelemetryAlertSink = None  # type: ignore
 
 LOGGER = logging.getLogger(__name__)
-
-
-def _require_observability_module(message: str) -> None:
-    guard = get_capability_guard()
-    if guard is None:
-        return
-    guard.require_module("observability_ui", message=message)
 
 
 _LONG_POLL_DEFAULT_REFRESH_SECONDS = 2.0
@@ -153,7 +148,7 @@ class FeedHealthMetricsExporter:
     def dashboard(self) -> list[dict[str, object]]:
         with self._lock:
             entries = [dict(entry) for entry in self._dashboard.values()]
-        return sorted(entries, key=lambda item: item.get("adapter", ""))
+        return sorted(entries, key=lambda item: str(item.get("adapter", "")))
 
 
 _FEED_HEALTH_METRICS_LOCK = threading.Lock()
@@ -283,7 +278,7 @@ class RiskJournalMetricsExporter:
     def metadata(self) -> dict[str, dict[str, object]]:
         """Zwraca mapę kluczy QML na metryki Prometheusa i etykiety."""
 
-        return dict(self._METADATA)
+        return {name: dict(metadata) for name, metadata in self._METADATA.items()}
 
 
 _RISK_JOURNAL_METRICS_LOCK = threading.Lock()
@@ -383,10 +378,16 @@ class UiTelemetryPrometheusExporter:
         gpu_utilization_critical_percent: float | int | None = None,
         ram_usage_warning_megabytes: float | int | None = None,
         ram_usage_critical_megabytes: float | int | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
-        _require_observability_module(
-            "Moduł Observability UI jest wymagany do eksportu telemetrii UI.",
-        )
+        from bot_core.security.guards import resolve_capability_guard
+
+        guard = resolve_capability_guard(capability_guard)
+        if guard is not None:
+            guard.require_module(
+                "observability_ui",
+                message="Moduł Observability UI jest wymagany do eksportu telemetrii UI.",
+            )
         self._registry = registry or get_global_metrics_registry()
         self._snapshot_total: CounterMetric = self._registry.counter(
             "bot_ui_snapshots_total", "Łączna liczba przetworzonych snapshotów UI"
@@ -1004,7 +1005,7 @@ class UiTelemetryPrometheusExporter:
                     if tag_labels:
                         self._jank_histogram.observe(overrun, labels=tag_labels)
             severity_payload = payload.get("severity")
-            severity: str | None = None
+            severity = None
             if isinstance(severity_payload, str):
                 normalized = severity_payload.strip().lower()
                 if normalized in {"warning", "critical"}:

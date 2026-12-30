@@ -31,11 +31,16 @@ instalacji bota.
 
    ```bash
    python scripts/check_update_integrity.py tmp/update_bundle \
-       --hmac-key hex:<klucz_lub_ścieżka_do_pliku>
+       --hmac-key-file /chroniony/klucz
    ```
 
-3. Skrypt wypisze wynik w formacie JSON. Wartość `status: ok` oznacza, że podpis i sumy
-   kontrolne są zgodne. W przypadku błędów otrzymasz szczegółową listę plików do naprawy.
+3. Skrypt wypisze wynik w formacie JSON. Do odbioru pakietu wymagane są `status: ok`
+   i `authenticity_verified: true`. Bez klucza wynik obejmuje diagnostykę struktury i sum
+   kontrolnych, a `authenticity_verified` ma wartość `false`.
+4. Plik dla `check_update_integrity` zachowuje dotychczasowy format tekstowy
+   `hex:`, `base64:` lub nieoznaczony UTF-8 z przycięciem otaczających białych znaków.
+   `local_orchestrator verify-update --signing-key-file` używa dokładnych bajtów pliku,
+   łącznie z zakończeniami wierszy. Obie komendy przyjmują najwyżej 4096 bajtów wejścia.
 
 ## 3. Kontrola dowodu TPM/licencji
 

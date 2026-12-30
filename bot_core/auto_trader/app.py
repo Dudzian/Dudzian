@@ -123,6 +123,12 @@ from bot_core.runtime.journal_analysis import (
     JournalAnalytics,
     analyse_decision_journal,
 )
+from bot_core.security.guards import (
+    CapabilityGuard,
+    CapabilityGuardInput,
+    LicenseCapabilityError,
+    USE_GLOBAL_CAPABILITY_GUARD,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -336,7 +342,7 @@ def normalize_guardrail_triggers(
     return normalized
 
 
-class GuardrailTimelineRecords(list):
+class GuardrailTimelineRecords(list[dict[str, Any]]):
     """Lista kubełków timeline'u guardrail wraz z metadanymi podsumowania."""
 
     def __init__(self, records: Iterable[dict[str, Any]], summary: Mapping[str, Any]):
@@ -774,6 +780,7 @@ class AutoTrader:
         execution_context: ExecutionContext | Callable[[], ExecutionContext] | None = None,
         data_provider: Optional[Any] = None,
         bootstrap_context: Any | None = None,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
         core_risk_engine: Any | None = None,
         core_execution_service: Any | None = None,
         ai_connector: Any | None = None,
@@ -791,7 +798,7 @@ class AutoTrader:
         decision_journal_context: Mapping[str, object] | None = None,
         portfolio_manager: Any | None = None,
         strategy_catalog: StrategyCatalog | None = None,
-        strategy_alias_map: Mapping[str, str] | None = None,
+        strategy_alias_map: Mapping[str, object] | None = None,
         strategy_alias_suffixes: Iterable[str] | None = None,
         enable_profiling: bool = False,
         profiling_top_stats: int = 25,
@@ -805,6 +812,25 @@ class AutoTrader:
         self.symbol_getter = symbol_getter
         self.market_data_provider = market_data_provider
         self.bootstrap_context = bootstrap_context
+        if bootstrap_context is not None:
+            context_guard = getattr(bootstrap_context, "capability_guard", None)
+            context_capabilities = getattr(bootstrap_context, "license_capabilities", None)
+            if not (
+                (context_guard is None and context_capabilities is None)
+                or (
+                    isinstance(context_guard, CapabilityGuard)
+                    and (
+                        context_capabilities is None
+                        or context_guard.capabilities is context_capabilities
+                    )
+                )
+            ):
+                raise LicenseCapabilityError(
+                    "Brak właściwego strażnika dla licencji kontekstu AutoTradera.",
+                    capability="auto_trader",
+                )
+            capability_guard = context_guard
+        self._capability_guard = capability_guard
         self._lock = threading.RLock()
         self._base_metric_labels: dict[str, str] = {}
 
@@ -3250,7 +3276,9 @@ class AutoTrader:
 
     def _build_decision_orchestrator(self) -> DecisionOrchestrator:
         try:
-            return DecisionOrchestrator(self._decision_engine_config)
+            return DecisionOrchestrator(
+                self._decision_engine_config, capability_guard=self._capability_guard
+            )
         except Exception as exc:  # pragma: no cover - diagnostic aid
             raise RuntimeError("AutoTrader requires a functional DecisionOrchestrator") from exc
 
@@ -3549,7 +3577,9 @@ class AutoTrader:
         try:
             from bot_core.strategies import regime_workflow
 
-            return regime_workflow.StrategyRegimeWorkflow(activation_history_limit=64)
+            return regime_workflow.StrategyRegimeWorkflow(
+                activation_history_limit=64, capability_guard=self._capability_guard
+            )
         except Exception:  # pragma: no cover - środowiska light bez strategii
             LOGGER.debug("StrategyRegimeWorkflow initialization failed", exc_info=True)
             return None
@@ -14902,7 +14932,7 @@ class AutoTrader:
         coerce_timestamps: bool = False,
         tz: tzinfo | None = timezone.utc,
         include_summary_metadata: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> GuardrailTimelineRecords:
         summary = self.summarize_guardrail_timeline(
             bucket_s=bucket_s,
             approved=approved,

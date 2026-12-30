@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
+import time
 from pathlib import Path
-import secrets
 from typing import Iterable, Mapping, Sequence
 
 import grpc
@@ -136,36 +137,10 @@ def perform_cloud_handshake(
             fingerprint=identity.fingerprint,
         )
 
-    payload = {
-        "license_id": identity.license_id,
-        "fingerprint": identity.fingerprint,
-        "nonce": secrets.token_hex(12),
-    }
-    try:
-        signature = sign_license_payload(
-            payload,
-            fingerprint=identity.fingerprint,
-            secret=license_secret,
-            secret_path=secret_path,
-        )
-    except FingerprintError as exc:
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         return CloudHandshakeResult(
-            status="missing_secret",
-            message=str(exc),
-            license_id=identity.license_id,
-            fingerprint=identity.fingerprint,
+            status="error", message="Niepoprawny timeout autoryzacji cloud."
         )
-
-    request = trading_pb2.CloudAuthRequest(
-        fingerprint=identity.fingerprint,
-        license_id=identity.license_id,
-        nonce=str(payload["nonce"]),
-        signature=trading_pb2.CloudAuthSignature(
-            algorithm=signature.get("algorithm", ""),
-            value=signature.get("value", ""),
-            key_id=signature.get("key_id", ""),
-        ),
-    )
 
     channel_options: list[tuple[str, str]] = []
     if options.authority_override:
@@ -174,18 +149,58 @@ def perform_cloud_handshake(
     metadata_seq = tuple(options.metadata if metadata is None else metadata)
 
     try:
+        deadline = time.monotonic() + timeout
+        if not math.isfinite(deadline):
+            raise ValueError("Niepoprawny termin autoryzacji cloud.")
         stub = trading_pb2_grpc.CloudAuthServiceStub(channel)
-        response = stub.AuthorizeClient(request, metadata=metadata_seq, timeout=timeout)
-    except grpc.RpcError as exc:
-        status_code = exc.code()
-        if status_code == grpc.StatusCode.UNIMPLEMENTED:
+        challenge = stub.IssueChallenge(
+            trading_pb2.CloudChallengeRequest(
+                license_id=identity.license_id, fingerprint=identity.fingerprint
+            ),
+            metadata=metadata_seq,
+            timeout=timeout,
+        )
+        if not challenge.nonce or len(challenge.nonce) > 128 or not 0 < challenge.ttl_seconds <= 60:
             return CloudHandshakeResult(
-                status="not_required",
-                message="CloudAuthService nie jest aktywny na serwerze",
+                status="error",
+                message="Serwer nie udostępnił poprawnego challenge cloud.",
                 license_id=identity.license_id,
                 fingerprint=identity.fingerprint,
             )
-        message = exc.details() or str(exc)
+        payload = {
+            "license_id": identity.license_id,
+            "fingerprint": identity.fingerprint,
+            "nonce": challenge.nonce,
+        }
+        signature = sign_license_payload(
+            payload,
+            fingerprint=identity.fingerprint,
+            secret=license_secret,
+            secret_path=secret_path,
+        )
+        request = trading_pb2.CloudAuthRequest(
+            fingerprint=identity.fingerprint,
+            license_id=identity.license_id,
+            nonce=challenge.nonce,
+            signature=trading_pb2.CloudAuthSignature(
+                algorithm=signature.get("algorithm", ""),
+                value=signature.get("value", ""),
+                key_id=signature.get("key_id", ""),
+            ),
+        )
+        remaining = deadline - time.monotonic()
+        if not math.isfinite(remaining) or not 0 < remaining <= timeout:
+            raise ValueError("Upłynął timeout autoryzacji cloud lub zmienił się zegar.")
+        response = stub.AuthorizeClient(request, metadata=metadata_seq, timeout=remaining)
+    except FingerprintError as exc:
+        return CloudHandshakeResult(
+            status="missing_secret",
+            message=str(exc),
+            license_id=identity.license_id,
+            fingerprint=identity.fingerprint,
+        )
+    except (grpc.RpcError, ValueError) as exc:
+        message = (exc.details() if isinstance(exc, grpc.RpcError) else str(exc)) or str(exc)
         return CloudHandshakeResult(
             status="error",
             message=message,
@@ -203,7 +218,7 @@ def perform_cloud_handshake(
         expires_at = response.expires_at.ToDatetime().replace(tzinfo=timezone.utc)
     elif now is not None and response.authorized:
         expires_at = now + timedelta(minutes=15)
-    status = "ok" if response.authorized else "denied"
+    status = "ok" if response.authorized and response.session_token else "denied"
     return CloudHandshakeResult(
         status=status,
         message=response.message or None,

@@ -88,15 +88,8 @@ Wszystkie zgłoszenia muszą zostać zarejestrowane w narzędziu śledzenia incy
 ## 9. Magazyn kluczy API i rotacja
 
 - `KeyringSecretStorage` szyfruje każdy sekret algorytmem AES-GCM (klucz pochodny z lokalnego fingerprintu) i przechowuje go w natywnym keychainie. Indeks pomocniczy znajduje się w `var/security/secret_index.json`.
-- W razie podejrzenia kompromitacji uruchom rotację klucza głównego:
-  ```bash
-  python - <<'PY'
-  from bot_core.security.keyring_storage import KeyringSecretStorage
-
-  storage = KeyringSecretStorage(service_name="dudzian.trading")
-  storage.rotate_master_key()
-  PY
-  ```
-- Po rotacji zweryfikuj dostępność krytycznych sekretów (Binance, Coinbase, alerty) i wykonaj audyt uprawnień.
+- `KeyringSecretStorage.rotate_master_key()` odmawia przed odczytem lub zmianą keychaina i indeksu. Backend natywny nie zapewnia wspólnej transakcji dla klucza głównego i wszystkich szyfrogramów; rotacja wymaga osobnej, przejrzanej procedury odzyskiwania. Nie ma automatycznego obejścia tej blokady.
+- W razie podejrzenia kompromitacji odwołaj zagrożone klucze API u dostawcy, zatrzymaj używające ich procesy i zachowaj istniejący magazyn do kontrolowanego odzyskiwania. Wymiana kluczy API giełdy i rotacja klucza szyfrującego magazyn to odrębne operacje.
+- Ta odmowa nie kwalifikuje custody ani Stage 9/10; status Production NO-GO pozostaje bez zmian.
 - W środowiskach headless korzystaj z `EncryptedFileSecretStorage` i przechowuj passphrase w sejfie zgodnie z polityką SOC.
 

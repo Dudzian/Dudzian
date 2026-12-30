@@ -22,11 +22,13 @@ import os
 import threading
 from queue import SimpleQueue, Empty
 from pathlib import Path
+from types import EllipsisType
 from typing import Iterable, Optional, Protocol, Sequence, TYPE_CHECKING, Any, Mapping
 
 if TYPE_CHECKING:  # pragma: no cover
     from bot_core.alerts.base import AlertRouter
     from bot_core.config.models import MetricsServiceConfig
+    from bot_core.security.guards import CapabilityGuardInput
 
 from bot_core.runtime._grpc_support import GrpcServerLifecycleMixin, validate_plaintext_grpc_host
 from bot_core.security.tokens import ServiceToken, ServiceTokenValidator
@@ -38,8 +40,10 @@ except ImportError:  # pragma: no cover - instrukcja dla developera
     trading_pb2 = None  # type: ignore
     trading_pb2_grpc = None  # type: ignore
 
-if trading_pb2_grpc is not None:  # pragma: no cover - zależne od wygenerowanych stubów
-    _MetricsServicerBase = trading_pb2_grpc.MetricsServiceServicer  # type: ignore
+if TYPE_CHECKING:
+    from bot_core.generated.trading_pb2_grpc import MetricsServiceServicer as _MetricsServicerBase
+elif trading_pb2_grpc is not None:  # pragma: no cover - zależne od wygenerowanych stubów
+    _MetricsServicerBase = trading_pb2_grpc.MetricsServiceServicer
 else:  # pragma: no cover - środowiska developerskie bez gRPC
     _MetricsServicerBase = object
 
@@ -402,6 +406,8 @@ class MetricsServiceServicer(_MetricsServicerBase):
         sinks: Iterable[MetricsSink] | None = None,
         auth_token: str | None = None,
         token_validator: ServiceTokenValidator | None = None,
+        *,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
         if trading_pb2_grpc is None or grpc is None:  # pragma: no cover - brak stubów
             raise RuntimeError(
@@ -420,7 +426,9 @@ class MetricsServiceServicer(_MetricsServicerBase):
                 try:
                     router = DefaultAlertRouter()
                     alert_sink = UiTelemetryAlertSink(
-                        router, jsonl_path=DEFAULT_UI_ALERTS_JSONL_PATH
+                        router,
+                        jsonl_path=DEFAULT_UI_ALERTS_JSONL_PATH,
+                        capability_guard=capability_guard,
                     )
                     sink_list.append(alert_sink)
                     self._alert_sink = alert_sink
@@ -429,7 +437,11 @@ class MetricsServiceServicer(_MetricsServicerBase):
         if UiTelemetryPrometheusExporter is not None:
             if not any(isinstance(sink, UiTelemetryPrometheusExporter) for sink in sink_list):
                 try:
-                    sink_list.append(UiTelemetryPrometheusExporter(alert_sink=self._alert_sink))
+                    sink_list.append(
+                        UiTelemetryPrometheusExporter(
+                            alert_sink=self._alert_sink, capability_guard=capability_guard
+                        )
+                    )
                 except Exception:  # pragma: no cover - błędna konfiguracja Prometheusa
                     _LOGGER.exception(
                         "Nie udało się zainicjalizować eksportera Prometheus dla telemetrii UI"
@@ -444,6 +456,8 @@ class MetricsServiceServicer(_MetricsServicerBase):
             return None
         metadata = getattr(context, "invocation_metadata", lambda: ())()
         for key, value in metadata or ():
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
             key_lower = key.lower()
             if key_lower == "authorization":
                 if value.lower().startswith("bearer "):
@@ -598,6 +612,7 @@ class MetricsServer(GrpcServerLifecycleMixin):
         runtime_metadata: Mapping[str, Any] | None = None,
         auth_token: str | None = None,
         token_validator: ServiceTokenValidator | None = None,
+        capability_guard: CapabilityGuardInput = ...,
     ) -> None:
         if grpc is None or trading_pb2_grpc is None:  # pragma: no cover
             raise RuntimeError(
@@ -605,12 +620,18 @@ class MetricsServer(GrpcServerLifecycleMixin):
             )
         if server_credentials is None:
             host = validate_plaintext_grpc_host(host)
+        if capability_guard is not None and not isinstance(capability_guard, EllipsisType):
+            capability_guard.require_module(
+                "observability_ui",
+                message="Moduł Observability UI jest wymagany do uruchomienia serwisu telemetrii UI.",
+            )
         self._store = MetricsSnapshotStore(maxlen=history_size)
         self._servicer = MetricsServiceServicer(
             self._store,
             sinks=sinks,
             auth_token=auth_token,
             token_validator=token_validator,
+            capability_guard=capability_guard,
         )
         self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
         trading_pb2_grpc.add_MetricsServiceServicer_to_server(self._servicer, self._server)
@@ -687,7 +708,8 @@ def create_server(
     tls_config: Mapping[str, Any] | Any | None = None,
     auth_token: str | None = None,
     token_validator: ServiceTokenValidator | None = None,
-):
+    capability_guard: CapabilityGuardInput = ...,
+) -> MetricsServer:
     """Pomocnicza funkcja do budowy serwera z domyślnymi sinkami."""
     base_sinks: list[MetricsSink] = []
     if enable_logging_sink:
@@ -759,6 +781,7 @@ def create_server(
         runtime_metadata=runtime_metadata,
         auth_token=auth_token,
         token_validator=token_validator,
+        capability_guard=capability_guard,
     )
     if reset_risk_profile_store is not None:
         try:
@@ -774,6 +797,7 @@ def build_metrics_server_from_config(
     sinks: Iterable[MetricsSink] | None = None,
     alerts_router: "AlertRouter" | None = None,
     token_validator: ServiceTokenValidator | None = None,
+    capability_guard: CapabilityGuardInput = ...,
 ) -> MetricsServer | None:
     """Buduje `MetricsServer` na bazie konfiguracji – zwraca ``None`` gdy wyłączony."""
     if config is None or not config.enabled:
@@ -996,7 +1020,11 @@ def build_metrics_server_from_config(
             if risk_profile_meta is not None:
                 sink_kwargs["risk_profile"] = dict(risk_profile_meta)
 
-            sink_list.append(UiTelemetryAlertSink(alerts_router, **sink_kwargs))
+            sink_list.append(
+                UiTelemetryAlertSink(
+                    alerts_router, capability_guard=capability_guard, **sink_kwargs
+                )
+            )
             ui_alerts_path = path_value
             ui_sink_attached = True
             ui_alerts_settings = {
@@ -1081,10 +1109,10 @@ def build_metrics_server_from_config(
     if ui_alerts_settings is None and risk_profile_meta is not None:
         ui_alerts_settings = {"risk_profile": dict(risk_profile_meta)}
     if risk_profiles_file_meta is not None:
-        if ui_alerts_settings is None:
-            ui_alerts_settings = {"risk_profiles_file": dict(risk_profiles_file_meta)}
-        else:
-            ui_alerts_settings["risk_profiles_file"] = dict(risk_profiles_file_meta)
+        ui_alerts_settings = {
+            **(ui_alerts_settings or {}),
+            "risk_profiles_file": dict(risk_profiles_file_meta),
+        }
 
     return create_server(
         host=config.host,
@@ -1099,4 +1127,5 @@ def build_metrics_server_from_config(
         tls_config=getattr(config, "tls", None),
         auth_token=getattr(config, "auth_token", None),
         token_validator=token_validator,
+        capability_guard=capability_guard,
     )

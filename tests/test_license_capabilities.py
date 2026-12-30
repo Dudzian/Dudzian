@@ -88,6 +88,23 @@ def test_build_capabilities_from_payload() -> None:
     assert not capabilities.is_trial_active(date(2025, 8, 1))
 
 
+@pytest.mark.parametrize("expiry", [None, "", "invalid-date", "2025-02-30", 123])
+def test_active_trial_rejects_invalid_declared_expiry(expiry: object) -> None:
+    payload = {"trial": {"enabled": True, "expires_at": expiry}}
+
+    with pytest.raises(ValueError, match="trial.expires_at"):
+        build_capabilities_from_payload(payload, effective_date=date(2025, 7, 5))
+
+
+def test_active_trial_without_declared_expiry_preserves_optional_field() -> None:
+    capabilities = build_capabilities_from_payload(
+        {"trial": {"enabled": True}}, effective_date=date(2025, 7, 5)
+    )
+
+    assert capabilities.trial.expires_at is None
+    assert capabilities.is_trial_active()
+
+
 def test_license_service_monotonic_effective_date(tmp_path) -> None:
     signing_key = SigningKey.generate()
     payload_bytes = json.dumps(SAMPLE_PAYLOAD, ensure_ascii=False, separators=(",", ":")).encode(
@@ -106,6 +123,7 @@ def test_license_service_monotonic_effective_date(tmp_path) -> None:
     audit_log_path = tmp_path / "admin.log"
     service = LicenseService(
         verify_key_hex=signing_key.verify_key.encode().hex(),
+        binding_secret_path=tmp_path / "binding_secret.key",
         state_path=state_path,
         status_path=status_path,
         audit_log_path=audit_log_path,
@@ -139,6 +157,7 @@ def test_license_service_monotonic_effective_date(tmp_path) -> None:
     # Powtórny odczyt z wcześniejszą datą zachowuje monotoniczność.
     service_late = LicenseService(
         verify_key_hex=signing_key.verify_key.encode().hex(),
+        binding_secret_path=tmp_path / "binding_secret.key",
         state_path=state_path,
         status_path=status_path,
         audit_log_path=audit_log_path,
@@ -165,6 +184,7 @@ def test_license_service_audit_reactivation(tmp_path) -> None:
     audit_log_path = tmp_path / "admin.log"
     service = LicenseService(
         verify_key_hex=signing_key.verify_key.encode().hex(),
+        binding_secret_path=tmp_path / "binding_secret.key",
         state_path=tmp_path / "state.json",
         status_path=tmp_path / "status.json",
         audit_log_path=audit_log_path,
@@ -210,6 +230,7 @@ def test_license_service_hwid_mismatch(tmp_path) -> None:
 
     service = LicenseService(
         verify_key_hex=signing_key.verify_key.encode().hex(),
+        binding_secret_path=tmp_path / "binding_secret.key",
         state_path=tmp_path / "state.json",
         status_path=tmp_path / "status.json",
         audit_log_path=tmp_path / "admin.log",
@@ -236,6 +257,7 @@ def test_license_service_hwid_provider_failure(tmp_path) -> None:
 
     service = LicenseService(
         verify_key_hex=signing_key.verify_key.encode().hex(),
+        binding_secret_path=tmp_path / "binding_secret.key",
         state_path=tmp_path / "state.json",
         status_path=tmp_path / "status.json",
         audit_log_path=tmp_path / "admin.log",

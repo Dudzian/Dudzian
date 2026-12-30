@@ -12,8 +12,9 @@ import threading
 import time
 import weakref
 from collections import Counter, defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 from pathlib import Path
@@ -24,9 +25,15 @@ from typing import (
     Awaitable,
     Callable,
     Iterable,
+    Literal,
     Mapping,
     MutableMapping,
+    Protocol,
     Sequence,
+    SupportsFloat,
+    SupportsIndex,
+    SupportsInt,
+    TypedDict,
 )
 
 from bot_core.runtime.observability import AlertSink
@@ -85,6 +92,9 @@ from bot_core.portfolio import (
 from bot_core.runtime.bootstrap import BootstrapContext, bootstrap_environment
 from bot_core.risk import StressOverrideRecommendation
 from bot_core.security.guards import (
+    CapabilityGuard,
+    CapabilityGuardInput,
+    USE_GLOBAL_CAPABILITY_GUARD,
     LicenseCapabilityError,
     get_capability_guard,
 )
@@ -259,7 +269,8 @@ def _load_market_intel_snapshots_from_reports(
                 "PortfolioGovernor: użyto fallbackowego raportu Market Intel %s",
                 report_path,
             )
-            return snapshots
+            if isinstance(snapshots, Mapping):
+                return snapshots
     return {}
 
 
@@ -293,7 +304,7 @@ def _load_stress_overrides_from_reports(
         return ()
     if overrides:
         _LOGGER.debug("PortfolioGovernor: użyto fallbackowego raportu Stress Lab %s", report_path)
-    return overrides
+    return tuple(overrides)
 
 
 def _ensure_local_market_data_availability(
@@ -316,18 +327,32 @@ def _ensure_local_market_data_availability(
     )
 
 
-def _minutes_to_timedelta(value: float | int | None, default_minutes: float) -> timedelta | None:
-    minutes = default_minutes if value in (None, "") else float(value)
+def _minutes_to_timedelta(
+    value: float | int | Literal[""] | None, default_minutes: float
+) -> timedelta | None:
+    minutes = default_minutes if value is None or value == "" else float(value)
     if minutes <= 0:
         return None
     return timedelta(minutes=minutes)
 
 
-def _safe_float(value: Any, *, default: float) -> float:
+def _numeric_float(value: object) -> float:
+    if isinstance(value, (str, bytes, bytearray, memoryview, SupportsFloat, SupportsIndex)):
+        return float(value)
+    raise TypeError(f"Expected a numeric value, got {type(value).__name__}")
+
+
+def _numeric_int(value: object) -> int:
+    if isinstance(value, (str, bytes, bytearray, SupportsInt, SupportsIndex)):
+        return int(value)
+    raise TypeError(f"Expected an integer value, got {type(value).__name__}")
+
+
+def _safe_float(value: object, *, default: float) -> float:
     if value in (None, ""):
         return float(default)
     try:
-        return float(value)
+        return _numeric_float(value)
     except (TypeError, ValueError):
         return float(default)
 
@@ -374,24 +399,25 @@ def _resolve_environment_name_for_mode(
         lowered = name.lower()
         return any(alias in lowered for alias in lowered_aliases)
 
-    for name in core_config.environments.keys():
+    environments: Mapping[str, EnvironmentConfig] = core_config.environments
+    for name in environments:
         if _matches(name):
             return name
 
     if prefer_offline is not None:
-        for name, env in core_config.environments.items():
+        for name, env in environments.items():
             if bool(getattr(env, "offline_mode", False)) is prefer_offline:
                 return name
 
     if environment_type is not None:
-        for name, env in core_config.environments.items():
+        for name, env in environments.items():
             env_kind = getattr(env, "environment", None)
             if env_kind is environment_type:
                 return name
             if isinstance(env_kind, str) and env_kind.lower() == environment_type.value:
                 return name
 
-    return next(iter(core_config.environments), None)
+    return next(iter(environments), None)
 
 
 def _create_cached_source(
@@ -430,6 +456,25 @@ class DailyTrendPipeline:
     tco_reporter: RuntimeTCOReporter | None = None
 
 
+def _bound_capability_guard(context: BootstrapContext) -> CapabilityGuard | None:
+    guard: CapabilityGuard | None = getattr(context, "capability_guard", None)
+    capabilities = getattr(context, "license_capabilities", None)
+    if capabilities is not None and (
+        not isinstance(guard, CapabilityGuard) or guard.capabilities is not capabilities
+    ):
+        raise LicenseCapabilityError(
+            "Kontekst runtime wymaga własnego zweryfikowanego CapabilityGuard.",
+            capability="runtime",
+        )
+    return guard
+
+
+def _close_bootstrap_context(context: BootstrapContext) -> None:
+    close = getattr(context, "close", None)
+    if callable(close):
+        close()
+
+
 def build_daily_trend_pipeline(
     *,
     environment_name: str,
@@ -452,10 +497,31 @@ def build_daily_trend_pipeline(
         core_config=core_config,
         bootstrap_fn=bootstrap_environment,
     )
+    try:
+        return _build_daily_trend_pipeline(
+            bootstrap_ctx,
+            environment_name=environment_name,
+            strategy_name=strategy_name,
+            controller_name=controller_name,
+            runtime_config=runtime_config,
+        )
+    except BaseException:
+        _close_bootstrap_context(bootstrap_ctx)
+        raise
+
+
+def _build_daily_trend_pipeline(
+    bootstrap_ctx: BootstrapContext,
+    *,
+    environment_name: str,
+    strategy_name: str | None,
+    controller_name: str | None,
+    runtime_config: RuntimeAppConfig | None,
+) -> DailyTrendPipeline:
     core_config = bootstrap_ctx.core_config
     environment = bootstrap_ctx.environment
     effective_risk_profile = bootstrap_ctx.risk_profile_name
-    guard = getattr(bootstrap_ctx, "capability_guard", None) or get_capability_guard()
+    guard = _bound_capability_guard(bootstrap_ctx)
 
     resolved_strategy_name = strategy_name or getattr(environment, "default_strategy", None)
     if not resolved_strategy_name:
@@ -746,6 +812,7 @@ async def consume_stream_async(
     on_heartbeat: Callable[[float], Awaitable[None] | None] | None = None,
     stop_condition: Callable[[], Awaitable[bool] | bool] | None = None,
     clock: Callable[[], float] | None = None,
+    on_finalizing: Callable[[], None] | None = None,
 ) -> None:
     """Asynchroniczna wersja :func:`consume_stream`.
 
@@ -790,7 +857,8 @@ async def consume_stream_async(
             return None
         result = func(*args)
         if inspect.isawaitable(result):
-            return await result  # type: ignore[return-value]
+            awaited: object = await result
+            return awaited
         return result
 
     try:
@@ -823,6 +891,8 @@ async def consume_stream_async(
                     f"Brak nowych danych w streamie '{batch.channel}' przez {timeout_value:.1f} s"
                 )
     finally:
+        if on_finalizing is not None:
+            on_finalizing()
         for closer in closers:
             try:
                 result = closer()
@@ -868,7 +938,25 @@ def _resolve_universe(
         ) from exc
 
 
-def _normalize_paper_settings(environment: EnvironmentConfig) -> MutableMapping[str, object]:
+class _PaperSettings(TypedDict):
+    valuation_asset: str
+    position_size: float
+    allowed_quotes: set[str]
+    default_leverage: float
+    initial_balances: Mapping[str, float]
+    default_market: Mapping[str, object]
+    market_overrides: Mapping[str, Mapping[str, object]]
+    portfolio_id: str
+    maker_fee: float
+    taker_fee: float
+    slippage_bps: float
+    ledger_directory: Path | None
+    ledger_filename_pattern: str
+    ledger_retention_days: int | None
+    ledger_fsync: bool
+
+
+def _normalize_paper_settings(environment: EnvironmentConfig) -> _PaperSettings:
     if environment.environment not in {Environment.PAPER, Environment.TESTNET}:
         raise ValueError(
             "Pipeline paper trading jest dostępny wyłącznie dla środowisk paper/testnet."
@@ -945,7 +1033,7 @@ def _normalize_paper_settings(environment: EnvironmentConfig) -> MutableMapping[
 def _derive_live_settings(
     environment: EnvironmentConfig,
     universe: InstrumentUniverseConfig,
-) -> MutableMapping[str, object]:
+) -> _PaperSettings:
     """Buduje minimalny zestaw parametrów dla trybu live."""
 
     adapter_settings = getattr(environment, "adapter_settings", {}) or {}
@@ -996,11 +1084,11 @@ def _build_markets(
     universe: InstrumentUniverseConfig,
     exchange_name: str,
     allowed_quotes: set[str],
-    paper_settings: Mapping[str, object],
+    paper_settings: _PaperSettings,
 ) -> Mapping[str, MarketMetadata]:
     markets: dict[str, MarketMetadata] = {}
-    default_market: Mapping[str, object] = paper_settings["default_market"]  # type: ignore[assignment]
-    overrides: Mapping[str, Mapping[str, object]] = paper_settings["market_overrides"]  # type: ignore[assignment]
+    default_market = paper_settings["default_market"]
+    overrides = paper_settings["market_overrides"]
 
     for instrument in universe.instruments:
         symbol = instrument.exchange_symbols.get(exchange_name)
@@ -1014,10 +1102,10 @@ def _build_markets(
         market = MarketMetadata(
             base_asset=instrument.base_asset.upper(),
             quote_asset=quote,
-            min_quantity=float(
+            min_quantity=_numeric_float(
                 per_symbol.get("min_quantity", default_market.get("min_quantity", 0.0))
             ),
-            min_notional=float(
+            min_notional=_numeric_float(
                 per_symbol.get("min_notional", default_market.get("min_notional", 0.0))
             ),
             step_size=_optional_float(per_symbol.get("step_size", default_market.get("step_size"))),
@@ -1091,7 +1179,7 @@ def _build_price_resolver(data_source: CachedOHLCVSource, interval: str) -> Pric
 def _optional_float(value: object) -> float | None:
     if value is None:
         return None
-    return float(value)
+    return _numeric_float(value)
 
 
 def _build_account_loader(
@@ -1252,6 +1340,12 @@ def _build_live_account_loader(adapter: ExchangeAdapter) -> Callable[[], Account
     return loader
 
 
+class _PipelineLifecycle(Enum):
+    OPEN = "open"
+    CLOSING = "closing"
+    CLOSED = "closed"
+
+
 @dataclass(slots=True)
 class MultiStrategyRuntime:
     """Zestaw komponentów do uruchomienia scheduler-a multi-strategy."""
@@ -1272,51 +1366,280 @@ class MultiStrategyRuntime:
     optimization_scheduler: OptimizationScheduler | None = None
     optimization_queue: OptimizationTaskQueue | None = None
 
-    def shutdown(self) -> None:
-        """Zatrzymuje komponenty dodatkowe (np. stream feed)."""
+    _lifecycle: _PipelineLifecycle = field(default=_PipelineLifecycle.OPEN, init=False, repr=False)
+    _lifecycle_changed: threading.Condition = field(
+        default_factory=threading.Condition, init=False, repr=False, compare=False
+    )
+    _starting_thread: int | None = field(default=None, init=False, repr=False)
+    _starting_async: bool = field(default=False, init=False, repr=False)
+    _closed: Future[None] = field(default_factory=Future, init=False, repr=False, compare=False)
+    _closing_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _closing_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _stream_stop_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _cleanup_thread: int | None = field(default=None, init=False, repr=False)
 
-        task = self.stream_feed_task
-        if task is not None and not task.done():
-            task.cancel()
-        if self.stream_feed is not None:
-            self.stream_feed.stop()
-        self.stream_feed_task = None
-        if self.optimization_scheduler is not None:
-            self.optimization_scheduler.stop()
-        if self.optimization_queue is not None:
-            self.optimization_queue.shutdown()
+    def _stop_optimization(self) -> None:
+        with ExitStack() as cleanup:
+            if self.optimization_queue is not None:
+                cleanup.callback(self.optimization_queue.shutdown)
+            if self.optimization_scheduler is not None:
+                cleanup.callback(self.optimization_scheduler.stop)
+
+    def _begin_stream_start(self, *, asynchronous: bool) -> bool:
+        with self._lifecycle_changed:
+            if self._lifecycle is not _PipelineLifecycle.OPEN:
+                raise RuntimeError("Pipeline jest zamykany lub został zamknięty.")
+            if self._starting_thread is not None:
+                if asynchronous or self._starting_async:
+                    raise RuntimeError("Trwa uruchamianie strumienia pipeline'u.")
+                return False
+            if self.stream_feed is None:
+                return False
+            self._starting_thread = threading.get_ident()
+            self._starting_async = asynchronous
+            return True
+
+    def _end_stream_start(self) -> None:
+        with self._lifecycle_changed:
+            self._starting_thread = None
+            self._starting_async = False
+            self._lifecycle_changed.notify_all()
 
     def start_stream(self) -> None:
-        """Uruchamia strumień strategii w trybie synchronicznym."""
-
-        if self.stream_feed is None:
+        """Start a synchronous stream while retaining the pipeline dependencies."""
+        if not self._begin_stream_start(asynchronous=False):
             return
-        self.stream_feed.start()
+        try:
+            feed = self.stream_feed
+            assert feed is not None
+            feed.start()
+        finally:
+            self._end_stream_start()
 
     def start_stream_async(
-        self,
-        *,
-        loop: asyncio.AbstractEventLoop | None = None,
+        self, *, loop: asyncio.AbstractEventLoop | None = None
     ) -> asyncio.Task[None] | None:
-        """Uruchamia strumień strategii na aktywnej pętli asyncio."""
-
-        if self.stream_feed is None:
+        """Start a stream on its owning event loop."""
+        if not self._begin_stream_start(asynchronous=True):
             return None
+        try:
+            feed = self.stream_feed
+            assert feed is not None
+            task = feed.start_async(loop=loop)
+            with self._lifecycle_changed:
+                self.stream_feed_task = task
+            return task
+        finally:
+            self._end_stream_start()
 
-        task = self.stream_feed.start_async(loop=loop)
-        self.stream_feed_task = task
-        return task
+    def _owned_stream_task(self) -> asyncio.Task[None] | None:
+        if isinstance(self.stream_feed, StreamingStrategyFeed):
+            task = self.stream_feed.async_task
+            if task is not None:
+                return task
+        return self.stream_feed_task
+
+    def _wait_for_stream_start(self) -> None:
+        with self._lifecycle_changed:
+            self._lifecycle_changed.wait_for(lambda: self._starting_thread is None)
+
+    def _check_shutdown_caller(self) -> None:
+        caller = threading.get_ident()
+        if caller in (self._starting_thread, self._cleanup_thread):
+            raise RuntimeError("Pipeline nie może czekać na własną operację lifecycle.")
+        feed = self.stream_feed
+        if isinstance(feed, StreamingStrategyFeed) and feed._thread is threading.current_thread():
+            raise RuntimeError("Zamykanie pipeline'u z jego wątku strumienia jest niedozwolone.")
+
+    def shutdown(self) -> None:
+        """Close once. A timeout leaves the shutdown owned by a background finalizer."""
+        with self._lifecycle_changed:
+            self._check_shutdown_caller()
+            task = self._owned_stream_task()
+            owner = self._lifecycle is _PipelineLifecycle.OPEN
+            if owner:
+                if self._starting_async or (task is not None and not task.done()):
+                    raise RuntimeError(
+                        "Aktywny strumień asynchroniczny wymaga shutdown_async() na jego pętli."
+                    )
+                self._lifecycle = _PipelineLifecycle.CLOSING
+                self._cleanup_thread = threading.get_ident()
+            elif self._lifecycle is _PipelineLifecycle.CLOSING and self._closing_loop is not None:
+                try:
+                    caller_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    caller_loop = None
+                if caller_loop is self._closing_loop:
+                    raise RuntimeError("Użyj shutdown_async() na pętli zamykania pipeline'u.")
+        if owner:
+            self._wait_for_stream_start()
+            feed = self.stream_feed
+            try:
+                if feed is not None:
+                    feed.stop()
+            except BaseException as exc:
+                timed_out = isinstance(feed, StreamingStrategyFeed) and isinstance(
+                    exc, TimeoutError
+                )
+                error = None if timed_out else exc
+                if isinstance(feed, StreamingStrategyFeed) and feed._worker_active():
+                    worker = threading.Thread(
+                        target=self._finish_after_worker,
+                        args=(feed, error),
+                        name="pipeline-shutdown",
+                        daemon=True,
+                    )
+                    with self._lifecycle_changed:
+                        self._cleanup_thread = None
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        # The original caller still owns cleanup if the
+                        # continuation thread could not be started.
+                        self._finish_after_worker(feed, error)
+                    raise
+                self._finish_shutdown(error)
+                if timed_out:
+                    raise
+            else:
+                self._finish_shutdown()
+        self._closed.result()
+
+    def _finish_after_worker(
+        self, feed: StreamingStrategyFeed, error: BaseException | None
+    ) -> None:
+        with self._lifecycle_changed:
+            self._cleanup_thread = threading.get_ident()
+        feed._join_worker()
+        self._finish_shutdown(error)
+
+    def _finish_shutdown(self, error: BaseException | None = None) -> None:
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(_close_bootstrap_context, self.bootstrap)
+                cleanup.callback(self._stop_optimization)
+                if error is not None:
+                    raise error
+        except BaseException as exc:
+            error = exc
+        with self._lifecycle_changed:
+            self.stream_feed_task = None
+            self._stream_stop_task = None
+            self._cleanup_thread = None
+            self._lifecycle = _PipelineLifecycle.CLOSED
+        if error is None:
+            self._closed.set_result(None)
+        else:
+            self._closed.set_exception(error)
+
+    @staticmethod
+    async def _wait_shutdown_step(step: asyncio.Future[None]) -> None:
+        # Keep ownership after repeated cancellation of the finalizer. A
+        # cancelled step itself still has to be handled by the caller.
+        while not step.done():
+            try:
+                await asyncio.shield(step)
+            except asyncio.CancelledError:
+                pass
+        step.result()
+
+    def _schedule_async_finalizer(self, loop: asyncio.AbstractEventLoop) -> None:
+        task = loop.create_task(self._finalize_async())
+        self._closing_task = task
+        task.add_done_callback(self._resume_cancelled_finalizer)
+
+    def _resume_cancelled_finalizer(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            with self._lifecycle_changed:
+                if self._closing_task is task and self._lifecycle is _PipelineLifecycle.CLOSING:
+                    self._schedule_async_finalizer(task.get_loop())
+
+    async def _stop_stream_for_shutdown(self, feed: StreamingStrategyFeed) -> None:
+        # A task factory may start this coroutine immediately.
+        with self._lifecycle_changed:
+            self._stream_stop_task = asyncio.current_task()
+        await feed.stop_async()
+
+    async def _finalize_async(self) -> None:
+        with self._lifecycle_changed:
+            starting = self._starting_thread is not None
+        if starting:
+            await self._wait_shutdown_step(
+                asyncio.create_task(asyncio.to_thread(self._wait_for_stream_start))
+            )
+        feed = self.stream_feed
+        error: BaseException | None = None
+        if feed is not None:
+            if self._stream_stop_task is None:
+                self._stream_stop_task = asyncio.create_task(self._stop_stream_for_shutdown(feed))
+            try:
+                await self._wait_shutdown_step(self._stream_stop_task)
+            except BaseException as exc:
+                error = exc
+
+            stream = self._owned_stream_task()
+            if stream is not None and not stream.done():
+                if isinstance(feed, StreamingStrategyFeed) and isinstance(
+                    error, asyncio.CancelledError
+                ):
+                    # If the stop operation itself was cancelled before it could
+                    # signal the reader, signal it once from the owner loop.
+                    feed.request_stop()
+                    feed._cancel_async_reader(stream)
+                try:
+                    await self._wait_shutdown_step(stream)
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+
+            if isinstance(feed, StreamingStrategyFeed):
+                if feed._worker_active():
+                    feed.request_stop()
+                    await self._wait_shutdown_step(
+                        asyncio.create_task(asyncio.to_thread(feed._join_worker))
+                    )
+                if isinstance(error, TimeoutError):
+                    error = None
+        self._finish_shutdown(error)
 
     async def shutdown_async(self) -> None:
-        """Asynchronicznie zatrzymuje komponenty runtime."""
+        """Wait for a single finalizer. Cancelling a waiter leaves that finalizer running."""
+        loop = asyncio.get_running_loop()
+        with self._lifecycle_changed:
+            self._check_shutdown_caller()
+            task = self._owned_stream_task()
+            caller = asyncio.current_task()
+            if caller is not None and caller is task:
+                # The stream can request the end of its own consumption. Only
+                # an external owner can join it and close the dependencies.
+                if isinstance(self.stream_feed, StreamingStrategyFeed):
+                    self.stream_feed.request_stop()
+                raise RuntimeError("Pipeline nie może zamknąć się z wnętrza własnego zadania.")
+            if caller is not None and caller in (self._closing_task, self._stream_stop_task):
+                raise RuntimeError("Finalizator pipeline'u nie może czekać na siebie.")
+            if task is not None and not task.done() and task.get_loop() is not loop:
+                if self._lifecycle is _PipelineLifecycle.OPEN:
+                    raise RuntimeError("shutdown_async() wymaga pętli właściciela strumienia.")
+            if self._starting_async:
+                raise RuntimeError("Zamykanie wymaga zakończenia startu asynchronicznego.")
+            if self._lifecycle is _PipelineLifecycle.OPEN:
+                self._lifecycle = _PipelineLifecycle.CLOSING
+                self._closing_loop = loop
+                self._schedule_async_finalizer(loop)
 
-        if self.stream_feed is not None:
-            await self.stream_feed.stop_async()
-        self.stream_feed_task = None
-        if self.optimization_scheduler is not None:
-            self.optimization_scheduler.stop()
-        if self.optimization_queue is not None:
-            self.optimization_queue.shutdown()
+        completion = asyncio.wrap_future(self._closed)
+        interrupted = False
+        while not completion.done():
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                # Keep the finalizer and its caller's loop alive until they can drain.
+                interrupted = True
+        if interrupted:
+            if not completion.cancelled():
+                completion.exception()
+            raise asyncio.CancelledError
+        completion.result()
 
     def diagnostics_snapshot(
         self,
@@ -1328,7 +1651,7 @@ class MultiStrategyRuntime:
     ) -> Mapping[str, object]:
         """Zwraca rozszerzoną migawkę administracyjną runtime."""
 
-        snapshot = self.scheduler.administrative_snapshot(
+        snapshot: dict[str, object] = self.scheduler.administrative_snapshot(
             include_metrics=include_metrics,
             only_active=only_active,
             tag=tag,
@@ -1523,12 +1846,18 @@ class StreamingStrategyFeed(StrategyDataFeed):
         self._thread: threading.Thread | None = None
         self._active_stream: Iterable[StreamBatch] | None = None
         self._async_task: asyncio.Task[None] | None = None
+        self._async_finalizing = False
+        self._async_stop_requested = False
         self._disabled = False
         self._buffers: dict[str, deque[MarketSnapshot]] = {}
         self._known_symbols = {symbol for values in self._symbols_map.values() for symbol in values}
         for symbol in self._known_symbols:
             self._buffers[symbol] = deque(maxlen=self._buffer_size)
         self._last_event_at: float | None = None
+
+    @property
+    def async_task(self) -> asyncio.Task[None] | None:
+        return self._async_task
 
     def start(self) -> None:
         if _is_test_mode_enabled():
@@ -1555,8 +1884,40 @@ class StreamingStrategyFeed(StrategyDataFeed):
             self._unregister_instance()
             raise
 
-    def stop(self, *, timeout: float = 5.0) -> None:
+    def _worker_active(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def _join_worker(self, timeout: float | None = None) -> None:
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+            if thread.is_alive():
+                raise TimeoutError(
+                    f"StreamingStrategyFeed worker thread still alive after {timeout}s"
+                )
+        if self._thread is thread:
+            self._thread = None
+
+    def _cancel_async_reader(self, task: asyncio.Task[None]) -> None:
+        if (
+            self._async_task is task
+            and not task.done()
+            and not self._async_finalizing
+            and not self._async_stop_requested
+        ):
+            self._async_stop_requested = True
+            task.cancel()
+
+    def _mark_async_finalizing(self) -> None:
+        self._async_finalizing = True
+
+    def request_stop(self) -> None:
+        """Ask the stream to exit instead of reconnecting after its current read."""
         self._stop_event.set()
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        self.request_stop()
         with self._lock:
             stream = self._active_stream
         if stream is not None:
@@ -1569,17 +1930,14 @@ class StreamingStrategyFeed(StrategyDataFeed):
                         "Nie udało się zamknąć aktywnego streamu strategii",
                         exc_info=True,
                     )
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=max(0.0, float(timeout)))
-            if self._thread.is_alive():
-                raise TimeoutError(
-                    "StreamingStrategyFeed.close_all_active timeout: "
-                    f"worker thread still alive after {timeout:.1f}s"
-                )
-        self._thread = None
+        self._join_worker(max(0.0, float(timeout)))
         task = self._async_task
         if task and not task.done():
-            task.cancel()
+            loop = task.get_loop()
+            if loop.is_running():
+                loop.call_soon_threadsafe(self._cancel_async_reader, task)
+            elif not loop.is_closed():
+                self._cancel_async_reader(task)
         self._unregister_instance()
 
     def ingest_batch(self, batch: StreamBatch) -> None:
@@ -1645,6 +2003,8 @@ class StreamingStrategyFeed(StrategyDataFeed):
                 loop = asyncio.get_event_loop()
 
         self._stop_event.clear()
+        self._async_finalizing = False
+        self._async_stop_requested = False
         self._async_task = loop.create_task(self._run_loop_async())
         self._register_instance()
         return self._async_task
@@ -1653,22 +2013,25 @@ class StreamingStrategyFeed(StrategyDataFeed):
         """Zatrzymuje asynchroniczną pętlę konsumpcji streamu."""
 
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self.stop()
+        if self._worker_active():
+            await asyncio.to_thread(self.stop)
 
         task = self._async_task
         if task is None:
             return
-        if not task.done():
-            task.cancel()
+        if task is asyncio.current_task():
+            raise RuntimeError("Strumień nie może czekać na własne zamknięcie.")
+        self._cancel_async_reader(task)
         try:
-            await task
-        except asyncio.CancelledError:  # pragma: no cover - oczekiwany scenariusz anulowania
-            pass
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                raise
         self._unregister_instance()
 
     def load_history(self, strategy_name: str, bars: int) -> Sequence[MarketSnapshot]:
-        return self._history_feed.load_history(strategy_name, bars)
+        history: Sequence[MarketSnapshot] = self._history_feed.load_history(strategy_name, bars)
+        return history
 
     def fetch_latest(self, strategy_name: str) -> Sequence[MarketSnapshot]:
         symbols = self._symbols_map.get(strategy_name, ())
@@ -1733,6 +2096,7 @@ class StreamingStrategyFeed(StrategyDataFeed):
                             "StreamingStrategyFeed.start_async wymaga, aby stream_factory zwracał AsyncIterable[StreamBatch], got: "
                             f"{type(stream)!r}"
                         )
+                    self._async_finalizing = False
                     await consume_stream_async(
                         stream,
                         handle_batch=self.ingest_batch,
@@ -1740,6 +2104,7 @@ class StreamingStrategyFeed(StrategyDataFeed):
                         idle_timeout=self._idle_timeout,
                         on_heartbeat=self._handle_heartbeat,
                         stop_condition=self._stop_event.is_set,
+                        on_finalizing=self._mark_async_finalizing,
                     )
                 except (StopIteration, StopAsyncIteration):
                     break
@@ -1754,6 +2119,7 @@ class StreamingStrategyFeed(StrategyDataFeed):
                 except Exception:  # pragma: no cover - logowanie dla diagnostyki
                     self._logger.exception("Błąd podczas przetwarzania streamu strategii")
 
+                self._async_finalizing = False
                 if self._stop_event.is_set():
                     break
                 if self._restart_delay > 0:
@@ -1862,7 +2228,7 @@ class StreamingStrategyFeed(StrategyDataFeed):
         if value in (None, ""):
             return None
         try:
-            return float(value)
+            return _numeric_float(value)
         except (TypeError, ValueError):
             return None
 
@@ -1872,7 +2238,10 @@ def _resolve_adapter_metrics_registry(
 ) -> MetricsRegistry | None:
     """Wyszukuje rejestr metryk powiązany z adapterem giełdowym."""
 
-    return _DATA_SOURCE_BOOTSTRAPPER.resolve_adapter_metrics_registry(adapter)
+    registry: MetricsRegistry | None = _DATA_SOURCE_BOOTSTRAPPER.resolve_adapter_metrics_registry(
+        adapter
+    )
+    return registry
 
 
 def _build_streaming_feed(
@@ -1924,6 +2293,8 @@ def _build_streaming_feed(
     elif isinstance(raw_channels, str):
         channels = [token.strip() for token in raw_channels.split(",") if token.strip()]
     else:
+        if not isinstance(raw_channels, Iterable):
+            raise TypeError("Stream channels must be iterable")
         channels = [str(token).strip() for token in raw_channels if str(token).strip()]
     if not channels:
         channels = ["ticker"]
@@ -1964,7 +2335,7 @@ def _build_streaming_feed(
     serializer = stream_settings.get("public_channel_serializer")
     if serializer is None:
         serializer = stream_settings.get("channel_serializer")
-    channel_serializer = None
+    channel_serializer: Callable[[Sequence[str]], str] | None = None
     if callable(serializer):
         channel_serializer = serializer
     else:
@@ -1972,7 +2343,7 @@ def _build_streaming_feed(
         if separator is None:
             separator = stream_settings.get("channel_separator")
         if isinstance(separator, str) and separator:
-            channel_serializer = lambda values, sep=separator: sep.join(values)  # noqa: E731
+            channel_serializer = separator.join
 
     def _build_body_params() -> Mapping[str, object] | None:
         body: dict[str, object] = {}
@@ -1999,11 +2370,11 @@ def _build_streaming_feed(
     else:
         jitter = (0.05, 0.30)
 
-    poll_interval = float(stream_settings.get("poll_interval", 0.5))
-    timeout = float(stream_settings.get("timeout", 10.0))
-    max_retries = int(stream_settings.get("max_retries", 3))
-    backoff_base = float(stream_settings.get("backoff_base", 0.25))
-    backoff_cap = float(stream_settings.get("backoff_cap", 2.0))
+    poll_interval = _numeric_float(stream_settings.get("poll_interval", 0.5))
+    timeout = _numeric_float(stream_settings.get("timeout", 10.0))
+    max_retries = _numeric_int(stream_settings.get("max_retries", 3))
+    backoff_base = _numeric_float(stream_settings.get("backoff_base", 0.25))
+    backoff_cap = _numeric_float(stream_settings.get("backoff_cap", 2.0))
     http_method = stream_settings.get("public_method") or stream_settings.get("method", "GET")
     params_in_body = bool(
         stream_settings.get("public_params_in_body", stream_settings.get("params_in_body", False))
@@ -2019,7 +2390,7 @@ def _build_streaming_feed(
 
     buffer_size_raw = stream_settings.get("buffer_size", 256)
     try:
-        feed_buffer_size = int(buffer_size_raw)
+        feed_buffer_size = _numeric_int(buffer_size_raw)
     except (TypeError, ValueError):
         feed_buffer_size = 256
     if feed_buffer_size < 1:
@@ -2030,7 +2401,7 @@ def _build_streaming_feed(
         stream_buffer_size = feed_buffer_size
     else:
         try:
-            stream_buffer_size = int(stream_buffer_raw)
+            stream_buffer_size = _numeric_int(stream_buffer_raw)
         except (TypeError, ValueError):
             stream_buffer_size = feed_buffer_size
         if stream_buffer_size < 1:
@@ -2066,10 +2437,10 @@ def _build_streaming_feed(
             metrics_registry=adapter_metrics,
         ).start()
 
-    heartbeat_interval = float(stream_settings.get("heartbeat_interval", 15.0))
+    heartbeat_interval = _numeric_float(stream_settings.get("heartbeat_interval", 15.0))
     idle_timeout_raw = stream_settings.get("idle_timeout")
-    idle_timeout = None if idle_timeout_raw in (None, "") else float(idle_timeout_raw)
-    restart_delay = float(stream_settings.get("restart_delay", 5.0))
+    idle_timeout = None if idle_timeout_raw in (None, "") else _numeric_float(idle_timeout_raw)
+    restart_delay = _numeric_float(stream_settings.get("restart_delay", 5.0))
 
     feed = StreamingStrategyFeed(
         history_feed=base_feed,
@@ -2109,7 +2480,7 @@ def _estimate_default_notional(paper_settings: Mapping[str, object]) -> float:
                     break
     position_size = 0.0
     try:
-        position_size = float(paper_settings.get("position_size", 0.1))
+        position_size = _numeric_float(paper_settings.get("position_size", 0.1))
     except (TypeError, ValueError):
         position_size = 0.1
     default_notional = balance * max(position_size, 0.0)
@@ -2250,15 +2621,24 @@ def _build_quality_lookup(
 
     def loader(version: str) -> Mapping[str, Any] | None:
         try:
-            return model_repository.get_quality_report(version)
+            report: object = model_repository.get_quality_report(version)
+            return report if isinstance(report, Mapping) else None
         except Exception:
             return None
 
     return loader
 
 
+class _OptimizationRuntime(Protocol):
+    optimization_scheduler: OptimizationScheduler | None
+    optimization_queue: OptimizationTaskQueue | None
+
+    @property
+    def data_feed(self) -> StrategyDataFeed: ...
+
+
 def _build_optimization_evaluator(
-    runtime: "MultiStrategyRuntime",
+    runtime: _OptimizationRuntime,
     task_cfg: StrategyOptimizationTaskConfig,
     optimization_cfg: RuntimeOptimizationSettings,
     quality_lookup: Callable[[str], Mapping[str, Any] | None],
@@ -2296,7 +2676,7 @@ def _build_optimization_evaluator(
         except Exception as exc:  # pragma: no cover - defensywne
             return 0.0, {"error": str(exc), "stage": "on_data"}
         average = score_sum / signal_count if signal_count else 0.0
-        metadata = {
+        metadata: dict[str, object] = {
             "signals": signal_count,
             "bars": len(history),
             "avg_confidence": average,
@@ -2309,54 +2689,60 @@ def _build_optimization_evaluator(
 
 
 def _configure_optimization_scheduler(
-    runtime: "MultiStrategyRuntime",
+    runtime: _OptimizationRuntime,
     *,
     core_config: CoreConfig,
     optimization_cfg: RuntimeOptimizationSettings | None,
     model_repository: ModelRepository | None = None,
     catalog: StrategyCatalog | None = None,
+    capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
 ) -> OptimizationScheduler | None:
     if optimization_cfg is None or not optimization_cfg.enabled:
         return None
 
     definitions = _collect_strategy_definitions(core_config)
-    optimizer = StrategyOptimizer(catalog or DEFAULT_STRATEGY_CATALOG)
-    optimization_queue = OptimizationTaskQueue(
-        max_workers=getattr(optimization_cfg, "max_concurrent_jobs", 1)
+    optimizer = StrategyOptimizer(
+        catalog or DEFAULT_STRATEGY_CATALOG, capability_guard=capability_guard
     )
-    quality_lookup = _build_quality_lookup(model_repository)
-    scheduler = OptimizationScheduler(
-        optimizer,
-        report_directory=getattr(optimization_cfg, "report_directory", None),
-        task_queue=optimization_queue,
-    )
+    with ExitStack() as attempt:
+        optimization_queue = OptimizationTaskQueue(
+            max_workers=getattr(optimization_cfg, "max_concurrent_jobs", 1)
+        )
+        attempt.callback(optimization_queue.shutdown)
+        quality_lookup = _build_quality_lookup(model_repository)
+        scheduler = OptimizationScheduler(
+            optimizer,
+            report_directory=getattr(optimization_cfg, "report_directory", None),
+            task_queue=optimization_queue,
+        )
 
-    for task_cfg in optimization_cfg.tasks:
-        definition = definitions.get(task_cfg.strategy)
-        if definition is None:
-            _LOGGER.warning(
-                "Pominięto zadanie optymalizacji '%s' – brak definicji strategii '%s'",
-                task_cfg.name,
-                task_cfg.strategy,
+        for task_cfg in optimization_cfg.tasks:
+            definition = definitions.get(task_cfg.strategy)
+            if definition is None:
+                _LOGGER.warning(
+                    "Pominięto zadanie optymalizacji '%s' – brak definicji strategii '%s'",
+                    task_cfg.name,
+                    task_cfg.strategy,
+                )
+                continue
+            evaluator = _build_optimization_evaluator(
+                runtime, task_cfg, optimization_cfg, quality_lookup
             )
-            continue
-        evaluator = _build_optimization_evaluator(
-            runtime, task_cfg, optimization_cfg, quality_lookup
-        )
-        scheduler.add_task(
-            config=task_cfg,
-            definition=definition,
-            evaluator=evaluator,
-            default_algorithm=optimization_cfg.default_algorithm,
-        )
+            scheduler.add_task(
+                config=task_cfg,
+                definition=definition,
+                evaluator=evaluator,
+                default_algorithm=optimization_cfg.default_algorithm,
+            )
 
-    if not scheduler.has_tasks():
-        optimization_queue.shutdown()
-        return None
+        if not scheduler.has_tasks():
+            return None
 
-    scheduler.start()
-    runtime.optimization_scheduler = scheduler
-    runtime.optimization_queue = optimization_queue
+        attempt.callback(scheduler.stop)
+        scheduler.start()
+        runtime.optimization_scheduler = scheduler
+        runtime.optimization_queue = optimization_queue
+        attempt.pop_all()
     return scheduler
 
 
@@ -2544,7 +2930,7 @@ def _resolve_capital_policy(
     rebalance_seconds: float | None = None
     if rebalance_entry not in (None, ""):
         try:
-            rebalance_seconds = float(rebalance_entry)
+            rebalance_seconds = _numeric_float(rebalance_entry)
         except (TypeError, ValueError):
             _LOGGER.debug(
                 "Nie udało się sparsować rebalance_seconds=%s dla polityki kapitału",
@@ -2611,13 +2997,12 @@ def _resolve_capital_policy(
             or spec.get("unassigned_weight")
             or spec.get("fallback_weight")
         )
-        default_weight = _safe_float(default_weight_entry, default=0.0)
-        if default_weight <= 0.0:
-            default_weight = None
+        parsed_weight = _safe_float(default_weight_entry, default=0.0)
+        default_weight = None if parsed_weight <= 0.0 else parsed_weight
         fallback_spec = spec.get("fallback") or spec.get("fallback_policy")
-        fallback_policy: CapitalAllocationPolicy | None = None
+        tag_fallback: CapitalAllocationPolicy | None = None
         if fallback_spec not in (None, ""):
-            fallback_policy, _ = _resolve_capital_policy(
+            tag_fallback, _ = _resolve_capital_policy(
                 fallback_spec,
                 _allow_profile=_allow_profile,
             )
@@ -2632,7 +3017,7 @@ def _resolve_capital_policy(
         policy = TagQuotaAllocation(
             tag_weights,
             label=label or name,
-            fallback_policy=fallback_policy,
+            fallback_policy=tag_fallback,
             inner_policy_factory=inner_factory,
             default_weight=default_weight,
             prefer_primary=prefer_primary,
@@ -2727,9 +3112,9 @@ def _resolve_capital_policy(
                 components.append((component_policy, weight_value, str(comp_label)))
         elif isinstance(components_source, Sequence):
             for entry in components_source:
-                component_spec: Any = entry
+                component_spec = entry
                 weight_value = 1.0
-                label_value: str | None = None
+                component_label: str | None = None
                 if isinstance(entry, Mapping):
                     weight_source = (
                         entry.get("weight") or entry.get("share") or entry.get("coefficient")
@@ -2737,7 +3122,7 @@ def _resolve_capital_policy(
                     weight_value = _safe_float(weight_source, default=1.0)
                     label_entry = entry.get("label") or entry.get("alias")
                     if isinstance(label_entry, str) and label_entry:
-                        label_value = label_entry
+                        component_label = label_entry
                     component_spec = (
                         entry.get("policy")
                         or entry.get("allocator")
@@ -2749,7 +3134,7 @@ def _resolve_capital_policy(
                 if component_spec in (None, "") or weight_value <= 0:
                     continue
                 component_policy, _ = _resolve_capital_policy(component_spec, _allow_profile=False)
-                components.append((component_policy, weight_value, label_value))
+                components.append((component_policy, weight_value, component_label))
         else:
             _LOGGER.debug(
                 "Polityka blended wymaga listy komponentów – otrzymano %s",
@@ -2764,7 +3149,7 @@ def _resolve_capital_policy(
         fallback_spec = (
             spec.get("fallback") or spec.get("fallback_policy") or spec.get("default_policy")
         )
-        fallback_policy: CapitalAllocationPolicy | None
+        fallback_policy = None
         if isinstance(fallback_spec, str) and fallback_spec.strip().lower() in {
             "none",
             "disabled",
@@ -2824,7 +3209,7 @@ def _resolve_capital_policy(
         floor: float = 0.0
         if floor_value not in (None, ""):
             try:
-                floor = max(0.0, float(floor_value))
+                floor = max(0.0, _numeric_float(floor_value))
             except (TypeError, ValueError):
                 _LOGGER.debug(
                     "Nie udało się sparsować floor=%s dla risk_profile",
@@ -2903,7 +3288,7 @@ def _build_decision_sink(
         raw_batch_cap = getattr(decision_config, "max_autonomous_open_winners_per_batch", None)
         if raw_batch_cap not in (None, ""):
             try:
-                max_autonomous_open_winners_per_batch = max(0, int(raw_batch_cap))
+                max_autonomous_open_winners_per_batch = max(0, _numeric_int(raw_batch_cap))
             except (TypeError, ValueError):  # pragma: no cover - konfiguracja może być uszkodzona
                 max_autonomous_open_winners_per_batch = None
 
@@ -3039,7 +3424,7 @@ class DecisionAwareSignalSink(StrategySignalSink):
         if value is None:
             return None
         try:
-            return float(value)
+            return _numeric_float(value)
         except (TypeError, ValueError):
             return None
 
@@ -3122,8 +3507,9 @@ class DecisionAwareSignalSink(StrategySignalSink):
         else:
             candidate_payload: Mapping[str, object] | None = None
             candidate_obj = getattr(evaluation, "candidate", None)
-            if isinstance(payload.get("candidate"), Mapping):
-                candidate_payload = dict(payload["candidate"])
+            prior_candidate = payload.get("candidate")
+            if isinstance(prior_candidate, Mapping):
+                candidate_payload = dict(prior_candidate)
             elif candidate_obj is not None:
                 candidate_payload = self._candidate_to_mapping(candidate_obj)
             if candidate_payload:
@@ -3772,7 +4158,8 @@ class DecisionAwareSignalSink(StrategySignalSink):
             payloads,
             history_limit=history_limit,
         )
-        return summary.model_dump(exclude_none=True)
+        payload: dict[str, object] = summary.model_dump(exclude_none=True)
+        return payload
 
     def _record_evaluation(
         self,
@@ -4308,7 +4695,7 @@ class DecisionAwareSignalSink(StrategySignalSink):
         loader = getattr(self._risk_engine, "snapshot_state", None)
         if callable(loader):
             try:
-                snapshot = loader(risk_profile)
+                snapshot: Mapping[str, object] | None = loader(risk_profile)
                 if snapshot is not None:
                     return snapshot
             except Exception:  # pragma: no cover - diagnostyka risk engine
@@ -4670,7 +5057,36 @@ def build_multi_strategy_runtime(
         adapter_factories=adapter_factories,
         bootstrap_fn=bootstrap_environment,
     )
-    guard = getattr(bootstrap_ctx, "capability_guard", None) or get_capability_guard()
+    with ExitStack() as attempt:
+        attempt.callback(_close_bootstrap_context, bootstrap_ctx)
+        runtime = _build_multi_strategy_runtime(
+            bootstrap_ctx,
+            environment_name=environment_name,
+            scheduler_name=scheduler_name,
+            telemetry_emitter=telemetry_emitter,
+            runtime_config=runtime_config,
+            start_stream=start_stream,
+            stream_async=stream_async,
+            async_loop=async_loop,
+            attempt=attempt,
+        )
+        attempt.pop_all()
+    return runtime
+
+
+def _build_multi_strategy_runtime(
+    bootstrap_ctx: BootstrapContext,
+    *,
+    environment_name: str,
+    scheduler_name: str | None,
+    telemetry_emitter: Callable[[str, Mapping[str, float]], None] | None,
+    runtime_config: RuntimeAppConfig | None,
+    start_stream: bool,
+    stream_async: bool,
+    async_loop: asyncio.AbstractEventLoop | None,
+    attempt: ExitStack,
+) -> MultiStrategyRuntime:
+    guard = _bound_capability_guard(bootstrap_ctx)
     if guard is not None:
         try:
             guard.require_runtime(
@@ -4712,7 +5128,7 @@ def build_multi_strategy_runtime(
     storage = cached_source.storage
     market_intel = MarketIntelAggregator(storage)
 
-    strategy_bootstrap = _STRATEGY_BOOTSTRAPPER.bootstrap(core_config)
+    strategy_bootstrap = _STRATEGY_BOOTSTRAPPER.bootstrap(core_config, capability_guard=guard)
     strategies = dict(strategy_bootstrap.strategies)
     interval_map: dict[str, str] = {}
     symbols_map: dict[str, Sequence[str]] = {}
@@ -4737,21 +5153,7 @@ def build_multi_strategy_runtime(
         exchange=environment.exchange,
         environment_name=getattr(environment.environment, "value", None),
     )
-    stream_task: asyncio.Task[None] | None = None
-    if stream_feed is not None:
-        if start_stream:
-            if stream_async:
-                try:
-                    stream_task = stream_feed.start_async(loop=async_loop)
-                except RuntimeError as exc:
-                    raise RuntimeError(
-                        "Asynchroniczne uruchomienie streamu wymaga aktywnej pętli asyncio."
-                    ) from exc
-            else:
-                stream_feed.start()
-        data_feed: StrategyDataFeed = stream_feed
-    else:
-        data_feed = base_feed
+    data_feed: StrategyDataFeed = stream_feed if stream_feed is not None else base_feed
     base_sink = InMemoryStrategySignalSink()
     decision_sink = _build_decision_sink(
         bootstrap=bootstrap_ctx,
@@ -4773,7 +5175,7 @@ def build_multi_strategy_runtime(
     allocation_interval: float | None = None
     if allocation_interval_raw not in (None, ""):
         try:
-            allocation_interval = float(allocation_interval_raw)
+            allocation_interval = _numeric_float(allocation_interval_raw)
         except (TypeError, ValueError):
             _LOGGER.debug(
                 "Nie udało się sparsować allocation_rebalance_seconds=%s",
@@ -4858,7 +5260,6 @@ def build_multi_strategy_runtime(
         portfolio_governor=portfolio_governor,
         tco_reporter=bootstrap_ctx.tco_reporter,
         stream_feed=stream_feed,
-        stream_feed_task=stream_task,
         decision_sink=decision_sink,
     )
 
@@ -4875,7 +5276,9 @@ def build_multi_strategy_runtime(
         optimization_cfg=optimization_cfg,
         model_repository=optimization_repo,
         catalog=DEFAULT_STRATEGY_CATALOG,
+        capability_guard=guard,
     )
+    attempt.callback(runtime_instance._stop_optimization)
     if optimization_scheduler is not None and hasattr(scheduler, "add_portfolio_decision_listener"):
 
         def _trigger_after_portfolio(decision: PortfolioDecision) -> None:
@@ -4889,6 +5292,18 @@ def build_multi_strategy_runtime(
                 )
 
         scheduler.add_portfolio_decision_listener(_trigger_after_portfolio)
+
+    if stream_feed is not None and start_stream:
+        attempt.callback(stream_feed.stop)
+        if stream_async:
+            try:
+                runtime_instance.start_stream_async(loop=async_loop)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    "Asynchroniczne uruchomienie streamu wymaga aktywnej pętli asyncio."
+                ) from exc
+        else:
+            runtime_instance.start_stream()
 
     return runtime_instance
 
@@ -5020,7 +5435,7 @@ def describe_multi_strategy_configuration(
                 pass
         schedules.append(entry)
 
-    schedules.sort(key=lambda item: item["name"])
+    schedules.sort(key=lambda item: str(item["name"]))
     allowed_strategies = {str(entry["strategy"]) for entry in schedules if entry.get("strategy")}
 
     policy_spec = getattr(scheduler_cfg, "capital_policy", None)
@@ -5033,7 +5448,7 @@ def describe_multi_strategy_configuration(
     cfg_interval = getattr(scheduler_cfg, "allocation_rebalance_seconds", None)
     if cfg_interval not in (None, ""):
         try:
-            policy_summary["configured_rebalance_seconds"] = float(cfg_interval)
+            policy_summary["configured_rebalance_seconds"] = _numeric_float(cfg_interval)
         except (TypeError, ValueError):
             policy_summary["configured_rebalance_seconds"] = cfg_interval
 
@@ -5076,7 +5491,7 @@ def describe_multi_strategy_configuration(
                     profile_entry[profile_name] = payload
                 else:
                     try:
-                        profile_entry[profile_name] = {"limit": int(raw_limit)}
+                        profile_entry[profile_name] = {"limit": _numeric_int(raw_limit)}
                     except (TypeError, ValueError):
                         continue
             if profile_entry:
@@ -5100,22 +5515,22 @@ def describe_multi_strategy_configuration(
         if suspension.duration_seconds is not None:
             payload["duration_seconds"] = float(suspension.duration_seconds)
         if kind != "tag" and allowed_strategies and target not in allowed_strategies:
-            capability_id: str | None = None
+            suspension_capability: str | None = None
             if kind == "schedule":
-                capability_id = (
+                suspension_capability = (
                     blocked_schedule_capabilities.get(target)
                     or strategy_capabilities.get(target)
                     or blocked_strategy_capabilities.get(target)
                 )
             else:
-                capability_id = blocked_strategy_capabilities.get(
+                suspension_capability = blocked_strategy_capabilities.get(
                     target
                 ) or strategy_capabilities.get(target)
-            if capability_id:
-                payload["capability"] = capability_id
+            if suspension_capability:
+                payload["capability"] = suspension_capability
                 key = f"{kind}:{target}".strip(":")
                 if key:
-                    blocked_suspension_capabilities.setdefault(key, capability_id)
+                    blocked_suspension_capabilities.setdefault(key, suspension_capability)
             blocked_suspensions.append(dict(payload))
             continue
         suspensions_payload.append(payload)

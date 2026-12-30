@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -10,7 +11,10 @@ import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
+
+if TYPE_CHECKING:
+    from bot_core.runtime.metrics_alerts import UiTelemetryAlertOptions
 
 from scripts.telemetry_risk_profiles import (
     get_metrics_service_overrides,
@@ -37,8 +41,10 @@ from bot_core.runtime.file_metadata import (
     permissions_from_mode as _permissions_from_mode,
     security_flags_from_mode as _security_flags_from_mode,
 )
+from bot_core.security.tokens import ServiceTokenValidator, build_service_token_validator
 
 # --- runtime gRPC jest opcjonalny podczas dev/CI (brak stubów/grpcio) --------
+_METRICS_RUNTIME_IMPORT_ERROR: Exception | None
 try:  # pragma: no cover - defensywne, gdy moduł runtime nie jest dostępny
     from bot_core.runtime import (
         JsonlSink as _RuntimeJsonlSink,
@@ -61,6 +67,24 @@ def _strip_kwargs(payload: Mapping[str, Any], keys: Iterable[str]) -> dict[str, 
     return {k: v for k, v in payload.items() if k not in keys_set}
 
 
+def _call_compatible_metrics_factory(factory: Any, attempts: Iterable[dict[str, Any]]) -> Any:
+    """Select compatible arguments before invoking a factory exactly once."""
+
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        signature = None
+    for option in attempts:
+        if signature is not None:
+            try:
+                signature.bind(**option)
+            except TypeError:
+                continue
+        # An internal TypeError is a construction failure, not a version probe.
+        return factory(**option)
+    raise RuntimeError("Nie udało się wywołać create_metrics_server z kompatybilnymi argumentami.")
+
+
 if _runtime_create_metrics_server is not None:
 
     def create_metrics_server(**kwargs):  # type: ignore[misc]
@@ -79,7 +103,7 @@ if _runtime_create_metrics_server is not None:
         base = dict(kwargs)
         _register(base)
 
-        # Starsze wersje runtime mogą nie obsługiwać alertów UI ani TLS.
+        # Optional UI features may be omitted; requested security must survive.
         ui_keys = {
             "enable_ui_alerts",
             "ui_alerts_jsonl_path",
@@ -91,9 +115,6 @@ if _runtime_create_metrics_server is not None:
             "ui_alerts_audit_fsync",
         }
         _register(_strip_kwargs(base, ui_keys))
-        _register(_strip_kwargs(base, ui_keys | {"tls_config"}))
-        _register(_strip_kwargs(base, ui_keys | {"auth_token"}))
-        _register(_strip_kwargs(base, ui_keys | {"tls_config", "auth_token"}))
 
         minimal_keys = {
             "host",
@@ -103,19 +124,13 @@ if _runtime_create_metrics_server is not None:
             "sinks",
             "jsonl_path",
             "jsonl_fsync",
+            "tls_config",
+            "auth_token",
+            "token_validator",
         }
         _register({k: v for k, v in base.items() if k in minimal_keys})
 
-        last_exc: Exception | None = None
-        for option in attempts:
-            try:
-                return _runtime_create_metrics_server(**option)  # type: ignore[misc]
-            except TypeError as exc:
-                last_exc = exc
-                continue
-        raise RuntimeError(
-            f"Nie udało się wywołać create_metrics_server z kompatybilnymi argumentami: {last_exc}"
-        )
+        return _call_compatible_metrics_factory(_runtime_create_metrics_server, attempts)
 
 else:  # pragma: no cover - wrapper nieaktywowany bez runtime
     create_metrics_server = None  # type: ignore[assignment]
@@ -366,7 +381,7 @@ def _apply_environment_overrides(
     override_keys: set[str] = set()
 
     def record_entry(**entry: object) -> None:
-        entries.append(entry)  # type: ignore[arg-type]
+        entries.append(entry)
 
     def skip_due_to_cli(option: str, env_var: str, raw: str) -> None:
         record_entry(
@@ -790,14 +805,12 @@ def _apply_environment_overrides(
                 value_sources[option] = "env_disabled"
                 override_keys.add(option)
                 record_entry(
-                    {
-                        "option": option,
-                        "variable": env_var,
-                        "raw_value": raw,
-                        "applied": True,
-                        "parsed_value": None,
-                        "note": "ui_alerts_audit_pattern_default",
-                    }
+                    option=option,
+                    variable=env_var,
+                    raw_value=raw,
+                    applied=True,
+                    parsed_value=None,
+                    note="ui_alerts_audit_pattern_default",
                 )
             else:
                 args.ui_alerts_audit_pattern = normalized
@@ -809,14 +822,12 @@ def _apply_environment_overrides(
                 value_sources[option] = "env_disabled"
                 override_keys.add(option)
                 record_entry(
-                    {
-                        "option": option,
-                        "variable": env_var,
-                        "raw_value": raw,
-                        "applied": True,
-                        "parsed_value": None,
-                        "note": "ui_alerts_audit_retention_default",
-                    }
+                    option=option,
+                    variable=env_var,
+                    raw_value=raw,
+                    applied=True,
+                    parsed_value=None,
+                    note="ui_alerts_audit_retention_default",
                 )
             else:
                 try:
@@ -1409,6 +1420,7 @@ def _build_server(
     auth_token: str | None,
     enable_ui_alerts: bool,
     ui_alerts_jsonl_path: Path | None,
+    token_validator: ServiceTokenValidator | None = None,
     ui_alerts_options: Mapping[str, Any] | None = None,
     ui_alerts_config: Mapping[str, Any] | None = None,
     ui_alerts_audit_dir: Path | None = None,
@@ -1652,37 +1664,37 @@ def _build_server(
                             jank_threshold = None
                     else:
                         jank_threshold = _DEFAULT_JANK_CRITICAL_THRESHOLD_MS
-                    sink_kwargs = dict(
-                        jsonl_path=ui_alerts_path,
-                        enable_reduce_motion_alerts=reduce_dispatch,
-                        enable_overlay_alerts=overlay_dispatch,
-                        enable_performance_alerts=performance_dispatch,
-                        enable_jank_alerts=jank_dispatch,
-                        log_reduce_motion_events=reduce_logging,
-                        log_overlay_events=overlay_logging,
-                        log_performance_events=performance_logging,
-                        log_jank_events=jank_logging,
-                        reduce_motion_category=reduce_category,
-                        reduce_motion_severity_active=reduce_active,
-                        reduce_motion_severity_recovered=reduce_recovered,
-                        overlay_category=overlay_category,
-                        overlay_severity_exceeded=overlay_exceeded,
-                        overlay_severity_recovered=overlay_recovered,
-                        performance_category=performance_category,
-                        performance_severity_warning=performance_warning,
-                        performance_severity_critical=performance_critical,
-                        performance_severity_recovered=performance_recovered,
-                        performance_event_to_frame_warning_ms=perf_event_warning,
-                        performance_event_to_frame_critical_ms=perf_event_critical,
-                        cpu_utilization_warning_percent=perf_cpu_warning,
-                        cpu_utilization_critical_percent=perf_cpu_critical,
-                        gpu_utilization_warning_percent=perf_gpu_warning,
-                        gpu_utilization_critical_percent=perf_gpu_critical,
-                        ram_usage_warning_megabytes=perf_ram_warning,
-                        ram_usage_critical_megabytes=perf_ram_critical,
-                        jank_category=jank_category,
-                        jank_severity_spike=jank_spike,
-                    )
+                    sink_kwargs: UiTelemetryAlertOptions = {
+                        "jsonl_path": ui_alerts_path,
+                        "enable_reduce_motion_alerts": reduce_dispatch,
+                        "enable_overlay_alerts": overlay_dispatch,
+                        "enable_performance_alerts": performance_dispatch,
+                        "enable_jank_alerts": jank_dispatch,
+                        "log_reduce_motion_events": reduce_logging,
+                        "log_overlay_events": overlay_logging,
+                        "log_performance_events": performance_logging,
+                        "log_jank_events": jank_logging,
+                        "reduce_motion_category": reduce_category,
+                        "reduce_motion_severity_active": reduce_active,
+                        "reduce_motion_severity_recovered": reduce_recovered,
+                        "overlay_category": overlay_category,
+                        "overlay_severity_exceeded": overlay_exceeded,
+                        "overlay_severity_recovered": overlay_recovered,
+                        "performance_category": performance_category,
+                        "performance_severity_warning": performance_warning,
+                        "performance_severity_critical": performance_critical,
+                        "performance_severity_recovered": performance_recovered,
+                        "performance_event_to_frame_warning_ms": perf_event_warning,
+                        "performance_event_to_frame_critical_ms": perf_event_critical,
+                        "cpu_utilization_warning_percent": perf_cpu_warning,
+                        "cpu_utilization_critical_percent": perf_cpu_critical,
+                        "gpu_utilization_warning_percent": perf_gpu_warning,
+                        "gpu_utilization_critical_percent": perf_gpu_critical,
+                        "ram_usage_warning_megabytes": perf_ram_warning,
+                        "ram_usage_critical_megabytes": perf_ram_critical,
+                        "jank_category": jank_category,
+                        "jank_severity_spike": jank_spike,
+                    }
                     if overlay_critical:
                         sink_kwargs["overlay_severity_critical"] = overlay_critical
                     if overlay_threshold is not None:
@@ -1736,7 +1748,7 @@ def _build_server(
                         ui_alerts_settings.setdefault("path", str(ui_alerts_path))
 
                     try:
-                        ui_sink = UiTelemetryAlertSink(router, **sink_kwargs)
+                        ui_sink = UiTelemetryAlertSink(router, capability_guard=..., **sink_kwargs)
                     except Exception:
                         LOGGER.exception(
                             "Nie udało się uruchomić UiTelemetryAlertSink – alerty UI zostaną pominięte"
@@ -1768,52 +1780,21 @@ def _build_server(
         enable_logging_sink=enable_logging_sink,
         sinks=sinks,
     )
-    # preferuj przekazanie wszystkiego; jeśli runtime nie zna opcji – degraduj łagodnie
-    attempts: list[dict[str, Any]] = []
+    # Security options remain mandatory even for older factory signatures.
     kw = dict(base_kwargs)
     if tls_config is not None:
         kw["tls_config"] = tls_config
     if auth_token is not None:
         kw["auth_token"] = auth_token
+    if token_validator is not None:
+        kw["token_validator"] = token_validator
     if ui_alerts_path is not None:
         kw["ui_alerts_jsonl_path"] = ui_alerts_path
     if ui_alerts_settings is not None:
         kw["ui_alerts_config"] = ui_alerts_settings
-    attempts.append(kw)
-
-    # fallbacki
-    if "tls_config" in kw:
-        k2 = dict(base_kwargs)
-        if auth_token is not None:
-            k2["auth_token"] = auth_token
-        if ui_alerts_path is not None:
-            k2["ui_alerts_jsonl_path"] = ui_alerts_path
-        if ui_alerts_settings is not None:
-            k2["ui_alerts_config"] = ui_alerts_settings
-        attempts.append(k2)
-    if "auth_token" in kw:
-        k3 = dict(base_kwargs)
-        if tls_config is not None:
-            k3["tls_config"] = tls_config
-        if ui_alerts_path is not None:
-            k3["ui_alerts_jsonl_path"] = ui_alerts_path
-        if ui_alerts_settings is not None:
-            k3["ui_alerts_config"] = ui_alerts_settings
-        attempts.append(k3)
-    attempts.append(dict(base_kwargs))
-
-    last_exc: Exception | None = None
-    for k in attempts:
-        try:
-            if ui_alerts_path is not None:
-                k.setdefault("ui_alerts_jsonl_path", ui_alerts_path)
-            return create_metrics_server(**k)  # type: ignore[misc]
-        except TypeError as exc:
-            last_exc = exc
-            continue
-    # jeśli wszystkie próby zawiodły
-    raise RuntimeError(
-        f"Nie udało się wywołać create_metrics_server z kompatybilnymi argumentami: {last_exc}"
+    return _call_compatible_metrics_factory(
+        create_metrics_server,
+        [kw, _strip_kwargs(kw, {"ui_alerts_jsonl_path", "ui_alerts_config"})],
     )
 
 
@@ -2206,101 +2187,36 @@ def _apply_core_metrics_config(
 
     # TLS – użyjemy getattr, by działać bez klas TLS w starszych gałęziach
     tls_cfg = getattr(metrics_config, "tls", None)
-    tls_overridden = {
-        key
-        for key in ("tls_cert", "tls_key", "tls_client_ca", "tls_require_client_cert")
-        if key in env_overrides
-    }
+    tls_defaults = dict.fromkeys(
+        ("tls_cert", "tls_key", "tls_client_ca", "tls_require_client_cert"),
+        "core_config_disabled",
+    )
+    if getattr(tls_cfg, "enabled", False):
+        # The server pair can be rotated independently from client authentication.
+        if "tls_cert" not in value_sources and "tls_key" not in value_sources:
+            cert = getattr(tls_cfg, "certificate_path", None)
+            key = getattr(tls_cfg, "private_key_path", None)
+            if cert and key:
+                args.tls_cert = Path(cert)
+                args.tls_key = Path(key)
+                tls_defaults["tls_cert"] = tls_defaults["tls_key"] = "core_config"
+            else:
+                tls_defaults["tls_cert"] = tls_defaults["tls_key"] = "core_config_incomplete"
 
-    enabled = bool(getattr(tls_cfg, "enabled", False)) if tls_cfg is not None else False
-    if enabled:
-        tls_cli = flag_provided("--tls-cert") or flag_provided("--tls-key")
-        if tls_cli and not tls_overridden:
-            sources.setdefault("tls_cert", "cli")
-            sources.setdefault("tls_key", "cli")
-            sources.setdefault(
-                "tls_client_ca",
-                "cli" if flag_provided("--tls-client-ca") else "core_config_disabled",
-            )
-            sources.setdefault(
-                "tls_require_client_cert",
-                "cli" if flag_provided("--tls-require-client-cert") else "core_config_disabled",
-            )
-        else:
-            if "tls_cert" not in tls_overridden and "tls_key" not in tls_overridden:
-                cert = getattr(tls_cfg, "certificate_path", None)
-                key = getattr(tls_cfg, "private_key_path", None)
-                if cert and key:
-                    args.tls_cert = Path(cert)
-                    args.tls_key = Path(key)
-                    sources.setdefault("tls_cert", "core_config")
-                    sources.setdefault("tls_key", "core_config")
-                    value_sources.setdefault("tls_cert", "core_config")
-                    value_sources.setdefault("tls_key", "core_config")
-                else:
-                    sources.setdefault("tls_cert", "core_config_incomplete")
-                    sources.setdefault("tls_key", "core_config_incomplete")
-                    value_sources.setdefault("tls_cert", "core_config_incomplete")
-                    value_sources.setdefault("tls_key", "core_config_incomplete")
-            if "tls_client_ca" not in tls_overridden:
-                ca = getattr(tls_cfg, "client_ca_path", None)
-                if ca and not flag_provided("--tls-client-ca"):
-                    args.tls_client_ca = Path(ca)
-                    sources.setdefault("tls_client_ca", "core_config")
-                    value_sources.setdefault("tls_client_ca", "core_config")
-                else:
-                    sources.setdefault(
-                        "tls_client_ca",
-                        "cli" if flag_provided("--tls-client-ca") else "core_config_none",
-                    )
-                    value_sources.setdefault(
-                        "tls_client_ca",
-                        "cli" if flag_provided("--tls-client-ca") else "core_config_none",
-                    )
-            if "tls_require_client_cert" not in tls_overridden:
-                if not flag_provided("--tls-require-client-cert"):
-                    args.tls_require_client_cert = bool(
-                        getattr(tls_cfg, "require_client_auth", False)
-                    )
-                    sources.setdefault("tls_require_client_cert", "core_config")
-                    value_sources.setdefault("tls_require_client_cert", "core_config")
-                else:
-                    sources.setdefault("tls_require_client_cert", "cli")
-    else:
-        if "tls_cert" not in tls_overridden:
-            sources.setdefault(
-                "tls_cert", "cli" if flag_provided("--tls-cert") else "core_config_disabled"
-            )
-            value_sources.setdefault(
-                "tls_cert",
-                "cli" if flag_provided("--tls-cert") else "core_config_disabled",
-            )
-        if "tls_key" not in tls_overridden:
-            sources.setdefault(
-                "tls_key", "cli" if flag_provided("--tls-key") else "core_config_disabled"
-            )
-            value_sources.setdefault(
-                "tls_key",
-                "cli" if flag_provided("--tls-key") else "core_config_disabled",
-            )
-        if "tls_client_ca" not in tls_overridden:
-            sources.setdefault(
-                "tls_client_ca",
-                "cli" if flag_provided("--tls-client-ca") else "core_config_disabled",
-            )
-            value_sources.setdefault(
-                "tls_client_ca",
-                "cli" if flag_provided("--tls-client-ca") else "core_config_disabled",
-            )
-        if "tls_require_client_cert" not in tls_overridden:
-            sources.setdefault(
-                "tls_require_client_cert",
-                "cli" if flag_provided("--tls-require-client-cert") else "core_config_disabled",
-            )
-            value_sources.setdefault(
-                "tls_require_client_cert",
-                "cli" if flag_provided("--tls-require-client-cert") else "core_config_disabled",
-            )
+        if "tls_client_ca" not in value_sources:
+            ca = getattr(tls_cfg, "client_ca_path", None)
+            if ca:
+                args.tls_client_ca = Path(ca)
+                tls_defaults["tls_client_ca"] = "core_config"
+            else:
+                tls_defaults["tls_client_ca"] = "core_config_none"
+
+        if "tls_require_client_cert" not in value_sources:
+            args.tls_require_client_cert = bool(getattr(tls_cfg, "require_client_auth", False))
+            tls_defaults["tls_require_client_cert"] = "core_config"
+
+    for option, default_source in tls_defaults.items():
+        sources[option] = value_sources.setdefault(option, default_source)
 
     # metadane poza parametrami startowymi
     value_sources.setdefault(
@@ -2649,6 +2565,7 @@ def _build_config_plan_payload(
     }
 
     ui_alerts_arg_path = Path(args.ui_alerts_jsonl).expanduser() if args.ui_alerts_jsonl else None
+    ui_alerts_config: dict[str, object]
 
     if server is None:
         runtime_state: dict[str, object] = {
@@ -2664,21 +2581,22 @@ def _build_config_plan_payload(
         }
         if runtime_unavailable_details is not None:
             runtime_state["details"] = runtime_unavailable_details
-        runtime_state["jsonl_sink"] = {
+        jsonl_state: dict[str, object] = {
             "path": str(jsonl_arg_path) if jsonl_arg_path else None,
             "fsync": bool(args.jsonl_fsync),
         }
+        runtime_state["jsonl_sink"] = jsonl_state
         if jsonl_arg_path is not None:
-            runtime_state["jsonl_sink"]["file"] = _file_reference_metadata(
-                jsonl_arg_path, role="jsonl"
-            )
-        runtime_state["ui_alerts_sink"] = {
+            jsonl_state["file"] = _file_reference_metadata(jsonl_arg_path, role="jsonl")
+        ui_alerts_state: dict[str, object] = {
             "path": str(ui_alerts_arg_path) if ui_alerts_arg_path else None,
             "disabled": bool(args.disable_ui_alerts),
         }
-        runtime_state["ui_alerts_sink"]["config"] = _ui_alerts_config_from_args(args)
+        runtime_state["ui_alerts_sink"] = ui_alerts_state
+        ui_alerts_config = _ui_alerts_config_from_args(args)
+        ui_alerts_state["config"] = ui_alerts_config
         if ui_alerts_arg_path is not None:
-            runtime_state["ui_alerts_sink"]["file"] = _file_reference_metadata(
+            ui_alerts_state["file"] = _file_reference_metadata(
                 ui_alerts_arg_path, role="ui_alerts_jsonl"
             )
         runtime_state["tls"] = {
@@ -2752,27 +2670,32 @@ def _build_config_plan_payload(
 
         ui_runtime_meta = runtime_metadata.get("ui_alerts_sink", {})
         if ui_runtime_meta:
-            runtime_state["ui_alerts_sink"] = {
+            ui_alerts_state = {
                 "path": ui_runtime_meta.get("path"),
                 "active": bool(ui_runtime_meta.get("active")),
             }
+            runtime_state["ui_alerts_sink"] = ui_alerts_state
+            runtime_config: object = ui_runtime_meta.get("config")
+            ui_alerts_config = dict(runtime_config) if isinstance(runtime_config, Mapping) else {}
             if ui_runtime_meta.get("config"):
-                runtime_state["ui_alerts_sink"]["config"] = ui_runtime_meta.get("config")
+                ui_alerts_state["config"] = ui_alerts_config
             if ui_runtime_meta.get("path"):
                 try:
-                    runtime_state["ui_alerts_sink"]["file"] = _file_reference_metadata(
+                    ui_alerts_state["file"] = _file_reference_metadata(
                         Path(ui_runtime_meta["path"]), role="ui_alerts_jsonl"
                     )
                 except Exception:  # pragma: no cover - diagnostyka
-                    runtime_state["ui_alerts_sink"]["file_error"] = "failed_to_stat"
+                    ui_alerts_state["file_error"] = "failed_to_stat"
         else:
-            runtime_state["ui_alerts_sink"] = {
+            ui_alerts_state = {
                 "path": str(ui_alerts_arg_path) if ui_alerts_arg_path else None,
                 "active": not args.disable_ui_alerts and bool(ui_alerts_arg_path),
             }
-            runtime_state["ui_alerts_sink"]["config"] = _ui_alerts_config_from_args(args)
+            runtime_state["ui_alerts_sink"] = ui_alerts_state
+            ui_alerts_config = _ui_alerts_config_from_args(args)
+            ui_alerts_state["config"] = ui_alerts_config
             if ui_alerts_arg_path is not None:
-                runtime_state["ui_alerts_sink"]["file"] = _file_reference_metadata(
+                ui_alerts_state["file"] = _file_reference_metadata(
                     ui_alerts_arg_path, role="ui_alerts_jsonl"
                 )
 
@@ -2811,16 +2734,16 @@ def _build_config_plan_payload(
             [{"class": info["class"], "module": info["module"]} for info in sinks_info],
         )
 
-    config_section = runtime_state["ui_alerts_sink"].setdefault("config", {})
-    config_section["audit"] = dict(audit_section)
+    ui_alerts_state.setdefault("config", ui_alerts_config)
+    ui_alerts_config["audit"] = dict(audit_section)
     if risk_profile_meta := getattr(args, "_ui_alerts_risk_profile_metadata", None):
-        config_section["risk_profile"] = dict(risk_profile_meta)
+        ui_alerts_config["risk_profile"] = dict(risk_profile_meta)
     if risk_profile_summary := getattr(args, "_ui_alerts_risk_profile_summary", None):
-        config_section["risk_profile_summary"] = dict(risk_profile_summary)
+        ui_alerts_config["risk_profile_summary"] = dict(risk_profile_summary)
     if risk_profiles_file_meta := getattr(args, "_ui_alerts_risk_profiles_file_metadata", None):
-        config_section["risk_profiles_file"] = dict(risk_profiles_file_meta)
-    if ui_alerts_arg_path is not None and "file" not in runtime_state["ui_alerts_sink"]:
-        runtime_state["ui_alerts_sink"]["file"] = _file_reference_metadata(
+        ui_alerts_config["risk_profiles_file"] = dict(risk_profiles_file_meta)
+    if ui_alerts_arg_path is not None and "file" not in ui_alerts_state:
+        ui_alerts_state["file"] = _file_reference_metadata(
             ui_alerts_arg_path, role="ui_alerts_jsonl"
         )
 
@@ -2831,7 +2754,9 @@ def _build_config_plan_payload(
     environment_entries: list[Mapping[str, object]] = []
     if environment_overrides:
         payload["environment_overrides"] = environment_overrides
-        environment_entries = list(environment_overrides.get("entries", ()))
+        entries = environment_overrides.get("entries", ())
+        if isinstance(entries, (list, tuple)):
+            environment_entries = [entry for entry in entries if isinstance(entry, Mapping)]
     if parameter_sources:
         payload["parameter_sources"] = dict(parameter_sources)
 
@@ -2972,6 +2897,12 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(args.log_level)
 
     provided_flags = _collect_provided_flags(raw_args)
+    # argparse accepts unique prefixes for TLS flags as well as their full names.
+    provided_flags.update(
+        f"--{option.replace('_', '-')}"
+        for option in ("tls_cert", "tls_key", "tls_client_ca", "tls_require_client_cert")
+        if getattr(args, option)
+    )
     value_sources = _initial_value_sources(provided_flags)
     env_section_mapping, env_override_keys = _apply_environment_overrides(
         args,
@@ -2981,6 +2912,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     environment_overrides_section = env_section_mapping or None
     core_config_section: Mapping[str, object] | None = None
+    metrics_config: MetricsServiceConfig | None = None
+    core_requires_tls = False
+    core_requires_client_cert = False
     if args.core_config:
         try:
             core_config = load_core_config(args.core_config)
@@ -2998,13 +2932,10 @@ def main(argv: list[str] | None = None) -> int:
                     value_sources=value_sources,
                 )
                 tls_cfg = getattr(metrics_config, "tls", None)
-                if tls_cfg is not None and bool(getattr(tls_cfg, "enabled", False)):
-                    if not getattr(tls_cfg, "certificate_path", None) or not getattr(
-                        tls_cfg, "private_key_path", None
-                    ):
-                        parser.error(
-                            "Sekcja runtime.metrics_service.tls wymaga pól certificate_path oraz private_key_path"
-                        )
+                core_requires_tls = bool(getattr(tls_cfg, "enabled", False))
+                core_requires_client_cert = core_requires_tls and bool(
+                    getattr(tls_cfg, "require_client_auth", False)
+                )
                 if not bool(getattr(metrics_config, "enabled", True)):
                     LOGGER.warning(
                         "runtime.metrics_service.enabled = false w %s – kontynuuję uruchamianie zgodnie z flagami.",
@@ -3039,12 +2970,38 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.history_size <= 0:
         parser.error("--history-size musi być dodatnie")
-    if bool(args.tls_cert) ^ bool(args.tls_key):
+    if not (args.tls_cert and args.tls_key) and (
+        core_requires_tls
+        or args.tls_cert
+        or args.tls_key
+        or args.tls_client_ca
+        or args.tls_require_client_cert
+    ):
         parser.error("TLS wymaga jednoczesnego podania --tls-cert oraz --tls-key")
+    if core_requires_client_cert and not args.tls_require_client_cert:
+        parser.error("Sekcja runtime.metrics_service.tls wymaga uwierzytelniania klientów TLS")
+    if args.tls_require_client_cert and not args.tls_client_ca:
+        parser.error("--tls-require-client-cert wymaga podania --tls-client-ca")
     for option in ("tls_cert", "tls_key", "tls_client_ca"):
         path = getattr(args, option)
         if path and not Path(path).exists():
             parser.error(f"Ścieżka {option.replace('_', '-')} nie istnieje: {path}")
+
+    token_validator: ServiceTokenValidator | None = None
+    rbac_entries = getattr(metrics_config, "rbac_tokens", ())
+    if rbac_entries:
+        if args.auth_token is not None:
+            parser.error(
+                "Konfiguracja MetricsService zawiera jednocześnie RBAC oraz token statyczny"
+            )
+        try:
+            token_validator = build_service_token_validator(
+                rbac_entries, default_scope="metrics.read"
+            )
+        except ValueError as exc:
+            parser.error(f"Nie udało się zbudować walidatora RBAC dla MetricsService: {exc}")
+        if token_validator is None or not token_validator.requires_token:
+            parser.error("Nie udało się zbudować walidatora RBAC dla MetricsService")
 
     backend_choice = (args.ui_alerts_audit_backend or "auto").lower()
     if backend_choice not in {"auto", "file", "memory"}:
@@ -3057,8 +3014,8 @@ def main(argv: list[str] | None = None) -> int:
     plan_requested = bool(
         args.config_plan_jsonl or args.print_config_plan or args.fail_on_security_warnings
     )
+    config_plan: Mapping[str, object] | None = None
     if not METRICS_RUNTIME_AVAILABLE:
-        config_plan: Mapping[str, object] | None = None
         security_warnings_detected = False
         if plan_requested:
             config_plan = _build_config_plan_payload(
@@ -3135,6 +3092,7 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     ui_alerts_config_payload: dict[str, object] | None = None
+    audit_directory: Path | None = None
     if not args.disable_ui_alerts:
         reduce_mode = (args.ui_alerts_reduce_mode or "enable").lower()
         overlay_mode = (args.ui_alerts_overlay_mode or "enable").lower()
@@ -3348,6 +3306,7 @@ def main(argv: list[str] | None = None) -> int:
         jsonl_path=jsonl_destination,
         jsonl_fsync=args.jsonl_fsync,
         auth_token=args.auth_token,
+        token_validator=token_validator,
         enable_ui_alerts=not args.disable_ui_alerts,
         ui_alerts_jsonl_path=ui_alerts_destination,
         ui_alerts_options=ui_alerts_options,
@@ -3382,12 +3341,11 @@ def main(argv: list[str] | None = None) -> int:
     LOGGER.info("MetricsService uruchomiony na %s", server.address)
     if args.print_address:
         print(server.address)
-    if args.auth_token:
+    if args.auth_token or token_validator is not None:
         LOGGER.info(
             "Serwer wymaga nagłówka Authorization: Bearer <token> od klientów telemetrycznych"
         )
 
-    config_plan: Mapping[str, object] | None = None
     security_warnings_detected = False
     if plan_requested:
         config_plan = _build_config_plan_payload(

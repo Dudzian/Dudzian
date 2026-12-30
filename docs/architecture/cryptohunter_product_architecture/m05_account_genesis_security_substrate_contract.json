@@ -36,11 +36,11 @@
     "index_behavior": {
       "role": "Operational rotation inventory; not trust authority",
       "loss_or_corruption": "Must not establish authenticity or freshness. An incomplete or wrong-domain index MUST make affected master-key rotation fail closed before destructive master-key replacement.",
-      "cross_authority_risk": "The current index records storage_key without service identity. A shared index lets service-local lookup return None for a foreign entry and current rotate_master_key then unregister that entry.",
+      "cross_authority_risk": "The generic index records storage_key without service identity. Rotation is now refused before any index or native backend access; a future controlled ceremony must retain service/domain isolation.",
       "foreign_service_inventory_mutation": "FORBIDDEN",
       "current_generic_guarantee": "NOT_PROVIDED: the AccountGenesis wrapper/future implementation MUST validate exclusive inventory before rotation"
     },
-    "rotation_behavior": "NON_TRANSACTIONAL: current rotate_master_key stores the new master key before re-encrypting all indexed secrets; the wrapper MUST NOT claim transactional safety",
+    "rotation_behavior": "REFUSED_BEFORE_ACCESS: generic rotate_master_key raises SecretStorageError before index/native backend access until a reviewed transactional recovery ceremony exists; no transactional safety or authority qualification is claimed.",
     "failure_semantics": "Native backend/HWID/decryption/write failures MUST make substrate unavailable; never regenerate enrolled authority secrets or accept partial rotation",
     "wrapper_fixed_scopes": [
       "service_name",

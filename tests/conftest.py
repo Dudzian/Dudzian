@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from importlib import import_module
 import os
 import socket
 import threading
@@ -13,6 +14,33 @@ from typing import Generator, cast
 import pytest
 
 from bot_core.backtest.simulation import SimulationScenario
+
+
+def _deny_native_vault(*args: object, **kwargs: object) -> None:
+    pytest.fail("Native credential access requires a dedicated WinVault job")
+
+
+def _protect_windows_test_session() -> None:
+    # LicenseService may implicitly sync a disk fixture to the default keyring.
+    # Children inherit a failing backend. Also stop explicit backend promotion
+    # (KeyringSecretStorage can replace the selected backend).
+    os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+    try:
+        keyring = import_module("keyring")
+    except ModuleNotFoundError as exc:
+        if exc.name != "keyring":
+            raise
+        return
+    keyring.set_keyring(import_module("keyring.backends.fail").Keyring())
+    backend = import_module("keyring.backends.Windows").WinVaultKeyring
+    for operation in ("_read_credential", "_set_password", "_delete_password"):
+        if not callable(getattr(backend, operation)):
+            pytest.fail("Unexpected WinVault backend")
+        setattr(backend, operation, _deny_native_vault)
+
+
+if sys.platform == "win32":
+    _protect_windows_test_session()
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +329,7 @@ def heavy_slippage_scenario() -> SimulationScenario:
 
 
 @contextmanager
-def _guard_network_connections() -> None:
+def _guard_network_connections() -> Generator[None, None, None]:
     """Block outbound network during tests to keep the suite hermetic."""
 
     allowed_hosts = {"127.0.0.1", "::1", "localhost"}
@@ -355,7 +383,7 @@ def _guard_network_connections() -> None:
 
 
 @pytest.fixture(autouse=True)
-def block_external_network() -> None:
+def block_external_network() -> Generator[None, None, None]:
     if os.environ.get("ALLOW_NETWORK_TESTS") == "1" or os.environ.get("RUN_NETWORK_TESTS") == "1":
         # Explicit opt-in for integration runs.
         yield
@@ -444,7 +472,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 @pytest.fixture(autouse=True, scope="session")
-def shutdown_background_components(shutdown_db_background_loop_at_session_end: None) -> None:
+def shutdown_background_components(
+    shutdown_db_background_loop_at_session_end: None,
+) -> Generator[None, None, None]:
     yield
     try:
         from bot_core.exchanges.streaming import LocalLongPollStream

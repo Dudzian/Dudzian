@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   native-linux:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:

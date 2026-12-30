@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+from io import BytesIO, TextIOWrapper
 import tarfile
 from pathlib import Path
 
@@ -43,6 +45,35 @@ def test_create_and_verify_release(tmp_path: Path) -> None:
     assert "strategies/grid.json" in paths
 
 
+@pytest.mark.parametrize(
+    ("archive_key", "trusted_key", "error"),
+    [
+        (b"synthetic-key", None, "klucza HMAC"),
+        (b"synthetic-key", b"", "klucza HMAC"),
+        (None, b"synthetic-key", "manifest.sig"),
+        (b"synthetic-key", b"different-key", "Podpis HMAC"),
+    ],
+)
+def test_release_authentication_refuses_installation(
+    tmp_path: Path, archive_key: bytes | None, trusted_key: bytes | None, error: str
+) -> None:
+    source = tmp_path / "source"
+    _write_file(source / "model.bin", "CANDIDATE")
+    archive = create_release_archive(
+        version="1.0",
+        output_path=tmp_path / "release.tgz",
+        models_dir=source,
+        strategies_dir=None,
+        signing_key=archive_key,
+    )
+    target = tmp_path / "models"
+    _write_file(target / "model.bin", "ACTIVE")
+    assert verify_release_archive(archive)["version"] == "1.0"
+    with pytest.raises(RuntimeError, match=error):
+        install_release_archive(archive, signing_key=trusted_key, models_target=target)
+    assert (target / "model.bin").read_text() == "ACTIVE"
+
+
 def test_install_release_creates_backups(tmp_path: Path) -> None:
     staging_models = tmp_path / "src_models"
     staging_strategies = tmp_path / "src_strategies"
@@ -81,11 +112,12 @@ def test_install_release_creates_backups(tmp_path: Path) -> None:
     assert "strategies" in backup_names
 
 
-def test_offline_update_cli_prepare_and_verify(tmp_path: Path, capsys) -> None:
+def test_offline_update_cli_prepare_and_verify(tmp_path: Path, capsys, monkeypatch) -> None:
     models_dir = tmp_path / "models"
     _write_file(models_dir / "model.bin", "DATA")
     archive = tmp_path / "release.tar.gz"
 
+    monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"cli-key\n")))
     offline_update.main(
         [
             "prepare-release",
@@ -95,27 +127,26 @@ def test_offline_update_cli_prepare_and_verify(tmp_path: Path, capsys) -> None:
             str(archive),
             "--models-dir",
             str(models_dir),
-            "--signing-key",
-            "cli-key",
+            "--signing-key-stdin",
         ]
     )
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["archive"] == str(archive)
 
+    monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"cli-key\n")))
     offline_update.main(
         [
             "verify-release",
             "--archive",
             str(archive),
-            "--signing-key",
-            "cli-key",
+            "--signing-key-stdin",
         ]
     )
     verified = json.loads(capsys.readouterr().out)
     assert verified["version"] == "3.1.0"
 
 
-def test_package_offline_release_cli(tmp_path: Path, capsys) -> None:
+def test_package_offline_release_cli(tmp_path: Path, capsys, monkeypatch) -> None:
     models_dir = tmp_path / "models"
     strategies_dir = tmp_path / "strategies"
     _write_file(models_dir / "model.bin", "M")
@@ -124,6 +155,7 @@ def test_package_offline_release_cli(tmp_path: Path, capsys) -> None:
     archive = tmp_path / "bundle.tar.gz"
     manifest_path = tmp_path / "manifest.json"
 
+    monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b"pack-key\n")))
     package_offline_release.main(
         [
             "--version",
@@ -134,8 +166,7 @@ def test_package_offline_release_cli(tmp_path: Path, capsys) -> None:
             str(models_dir),
             "--strategies-dir",
             str(strategies_dir),
-            "--signing-key",
-            "pack-key",
+            "--signing-key-stdin",
             "--manifest-output",
             str(manifest_path),
         ]

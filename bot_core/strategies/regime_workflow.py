@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta, timezone
 from types import MappingProxyType
-from typing import Iterable, Mapping, MutableMapping, Sequence
+from typing import Iterable, Mapping, MutableMapping, Sequence, TypedDict
 
 import pandas as pd
 
@@ -23,7 +23,12 @@ from bot_core.ai import (
 from bot_core.auto_trader.schedule import ScheduleWindow
 from bot_core.decision.models import DecisionCandidate
 from bot_core.decision.orchestrator import DecisionOrchestrator
-from bot_core.security.guards import LicenseCapabilityError, get_capability_guard
+from bot_core.security.guards import (
+    CapabilityGuardInput,
+    LicenseCapabilityError,
+    USE_GLOBAL_CAPABILITY_GUARD,
+    resolve_capability_guard,
+)
 from bot_core.security.signing import build_hmac_signature, canonical_json_bytes
 from bot_core.strategies.catalog import StrategyPresetWizard
 from bot_core.trading.engine import TradingParameters
@@ -33,6 +38,38 @@ from bot_core.trading.strategies.plugins import (
 
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _PluginMetadata(TypedDict):
+    strategies: Mapping[str, Mapping[str, object]]
+    license_tiers: tuple[str, ...]
+    risk_classes: tuple[str, ...]
+    required_data: tuple[str, ...]
+    capabilities: tuple[str, ...]
+    tags: tuple[str, ...]
+
+
+class _PresetMetadata(TypedDict):
+    strategy_keys: tuple[str, ...]
+    strategy_names: tuple[str, ...]
+    license_tiers: tuple[str, ...]
+    risk_classes: tuple[str, ...]
+    required_data: tuple[str, ...]
+    capabilities: tuple[str, ...]
+    tags: tuple[str, ...]
+    preset_metadata: tuple[tuple[str, object], ...]
+
+
+def _strategy_entries(preset: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    entries = preset.get("strategies", ())
+    if not isinstance(entries, Iterable):
+        raise TypeError("Preset strategies must be iterable")
+    result: list[Mapping[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise TypeError("Preset strategy must be a mapping")
+        result.append(entry)
+    return tuple(result)
 
 
 _DEFAULT_FALLBACK_WEIGHTS = MappingProxyType(
@@ -59,9 +96,11 @@ def _normalize_regime(value: MarketRegime | str | None) -> MarketRegime | None:
         raise ValueError(f"Unsupported market regime: {value!r}") from None
 
 
-def _gather_strings(mapping: Iterable[Iterable[str]]) -> tuple[str, ...]:
+def _gather_strings(mapping: Iterable[object]) -> tuple[str, ...]:
     items: list[str] = []
     for group in mapping:
+        if not isinstance(group, Iterable):
+            raise TypeError("Preset metadata group must be iterable")
         for entry in group:
             candidate = str(entry).strip()
             if not candidate:
@@ -209,7 +248,9 @@ class StrategyRegimeWorkflow:
         decision_engine: DecisionOrchestrator | None = None,
         logger: logging.Logger | None = None,
         activation_history_limit: int | None = 50,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
     ) -> None:
+        self._capability_guard = capability_guard
         self._wizard = wizard or StrategyPresetWizard()
         self._classifier = classifier or MarketRegimeClassifier()
         thresholds_loader = getattr(self._classifier, "thresholds_loader", None)
@@ -722,7 +763,12 @@ class StrategyRegimeWorkflow:
         key_id: str | None,
         metadata: Mapping[str, object] | None,
     ) -> _RegisteredPreset:
-        preset = self._wizard.build_preset(name, entries, metadata=metadata)
+        if self._capability_guard is USE_GLOBAL_CAPABILITY_GUARD:
+            preset = self._wizard.build_preset(name, entries, metadata=metadata)
+        else:
+            preset = self._wizard.build_preset(
+                name, entries, metadata=metadata, capability_guard=self._capability_guard
+            )
         details = self._extract_metadata(preset)
         version = self._build_version_info(preset, details, signing_key=signing_key, key_id=key_id)
         return _RegisteredPreset(
@@ -805,8 +851,8 @@ class StrategyRegimeWorkflow:
                 if strategy_name:
                     weights.setdefault(strategy_name, 0.0)
 
-        for plugin_name in self._plugin_catalog.available():
-            weights.setdefault(plugin_name, 0.0)
+        for available_name in self._plugin_catalog.available():
+            weights.setdefault(available_name, 0.0)
 
         positive = {name: max(0.0, float(value)) for name, value in weights.items()}
         total = sum(positive.values())
@@ -820,9 +866,7 @@ class StrategyRegimeWorkflow:
             normalised = {name: value / total for name, value in positive.items()}
         return {name: normalised.get(name, 0.0) for name in sorted(normalised)}
 
-    def _collect_plugin_metadata(
-        self, weights: Mapping[str, float]
-    ) -> Mapping[str, tuple[str, ...] | Mapping[str, Mapping[str, object]]]:
+    def _collect_plugin_metadata(self, weights: Mapping[str, float]) -> _PluginMetadata:
         strategies: dict[str, Mapping[str, object]] = {}
         license_tiers: list[str] = []
         risk_classes: list[str] = []
@@ -886,7 +930,9 @@ class StrategyRegimeWorkflow:
                 ts = pd.Timestamp(index[-1])
                 if ts.tzinfo is not None:
                     ts = ts.tz_convert(None)
-                return ts.to_pydatetime()
+                converted: object = ts.to_pydatetime()
+                if isinstance(converted, datetime):
+                    return converted
         except Exception:  # pragma: no cover - defensywne
             pass
         moment = candidate_now or datetime.utcnow()
@@ -894,10 +940,8 @@ class StrategyRegimeWorkflow:
             return moment.astimezone(timezone.utc).replace(tzinfo=None)
         return moment
 
-    def _extract_metadata(
-        self, preset: Mapping[str, object]
-    ) -> MutableMapping[str, tuple[str, ...]]:
-        strategies = tuple(preset.get("strategies", []))
+    def _extract_metadata(self, preset: Mapping[str, object]) -> _PresetMetadata:
+        strategies = _strategy_entries(preset)
         strategy_keys = _gather_strings([[entry.get("engine", "")] for entry in strategies])
         strategy_names = _gather_strings(
             [[entry.get("name", entry.get("engine", ""))] for entry in strategies]
@@ -929,7 +973,7 @@ class StrategyRegimeWorkflow:
     def _build_version_info(
         self,
         preset: Mapping[str, object],
-        metadata: Mapping[str, tuple[str, ...] | tuple[tuple[str, object], ...]],
+        metadata: _PresetMetadata,
         *,
         signing_key: bytes,
         key_id: str | None,
@@ -1043,7 +1087,7 @@ class StrategyRegimeWorkflow:
         *,
         raise_on_error: bool = False,
     ) -> tuple[str, ...]:
-        guard = get_capability_guard()
+        guard = resolve_capability_guard(self._capability_guard)
         if guard is None:
             return ()
         preset_name = str(preset.preset.get("name", "preset"))
@@ -1080,8 +1124,8 @@ class StrategyRegimeWorkflow:
 
         unique_issues = tuple(dict.fromkeys(issues))
         if raise_on_error:
-            capability = last_exc.capability if last_exc is not None else None
-            raise LicenseCapabilityError("; ".join(unique_issues), capability=capability)
+            capability_id = last_exc.capability if last_exc is not None else None
+            raise LicenseCapabilityError("; ".join(unique_issues), capability=capability_id)
         return unique_issues
 
     def _build_candidates(
@@ -1089,18 +1133,22 @@ class StrategyRegimeWorkflow:
         preset: Mapping[str, object],
         version: PresetVersionInfo,
     ) -> tuple[DecisionCandidate, ...]:
-        strategies = tuple(preset.get("strategies", []))
+        strategies = _strategy_entries(preset)
         candidates: list[DecisionCandidate] = []
         for entry in strategies:
-            metadata = dict(entry.get("metadata", {})) if isinstance(entry, Mapping) else {}
+            raw_metadata = entry.get("metadata", {})
+            if not isinstance(raw_metadata, Mapping):
+                raise TypeError("Preset strategy metadata must be a mapping")
+            metadata = dict(raw_metadata)
+            raw_tags = entry.get("tags", ())
+            if not isinstance(raw_tags, Iterable):
+                raise TypeError("Preset strategy tags must be iterable")
             metadata.update(
                 {
                     "preset": preset.get("name"),
                     "preset_version": version.hash,
-                    "tags": tuple(entry.get("tags", [])) if isinstance(entry, Mapping) else tuple(),
-                    "license_tier": entry.get("license_tier")
-                    if isinstance(entry, Mapping)
-                    else None,
+                    "tags": tuple(raw_tags),
+                    "license_tier": entry.get("license_tier"),
                 }
             )
             probability = float(metadata.get("expected_probability", 1.0))

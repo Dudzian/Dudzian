@@ -174,7 +174,12 @@ def _write_config(
         },
     }
     if ai_overrides:
-        ai_section = config["environments"]["paper_ai"]["ai"]
+        environments = config["environments"]
+        assert isinstance(environments, dict)
+        paper = environments["paper_ai"]
+        assert isinstance(paper, dict)
+        ai_section = paper["ai"]
+        assert isinstance(ai_section, dict)
         for key, value in ai_overrides.items():
             ai_section[key] = value
 
@@ -232,6 +237,7 @@ def test_bootstrap_environment_loads_ai_and_executes(tmp_path: Path, temp_model_
 
     candidates = asyncio.run(connector.generate_candidates("BTCUSDT", df))
     candidate = candidates[0]
+    assert context.decision_orchestrator is not None
     evaluation = context.decision_orchestrator.evaluate_candidate(
         candidate,
         DecisionContext(
@@ -299,7 +305,7 @@ def test_bootstrap_registers_ai_ensembles_and_pipeline(
     _PIPELINE_RESULTS.clear()
 
     class RecordingAIManager:
-        def __init__(self, *, ai_threshold_bps: float, model_dir: Path):
+        def __init__(self, *, ai_threshold_bps: float, model_dir: Path, capability_guard=None):
             self.ai_threshold_bps = ai_threshold_bps
             self.model_dir = Path(model_dir)
             self.import_calls: list[tuple[str, str, str]] = []
@@ -318,7 +324,7 @@ def test_bootstrap_registers_ai_ensembles_and_pipeline(
             weights: tuple[float, ...] | None = None,
             override: bool = False,
         ) -> SimpleNamespace:
-            record = {
+            record: dict[str, object] = {
                 "name": name,
                 "components": tuple(components),
                 "aggregation": aggregation,
@@ -411,12 +417,9 @@ def test_bootstrap_registers_ai_ensembles_and_pipeline(
     assert context.ai_pipeline_pending is None
     assert len(manager.pipeline_calls) == 2
     pipeline_call = manager.pipeline_calls[0]
-    assert pipeline_call["df_provider"].__name__ == stub_df_provider.__name__
-    assert pipeline_call["df_provider"].__module__.endswith("test_bootstrap_ai_runtime")
-    assert pipeline_call["baseline_provider"].__name__ == stub_baseline_provider.__name__
-    assert pipeline_call["baseline_provider"].__module__.endswith("test_bootstrap_ai_runtime")
-    assert pipeline_call["on_result"].__name__ == stub_on_pipeline_result.__name__
-    assert pipeline_call["on_result"].__module__.endswith("test_bootstrap_ai_runtime")
+    assert pipeline_call["df_provider"] is stub_df_provider
+    assert pipeline_call["baseline_provider"] is stub_baseline_provider
+    assert pipeline_call["on_result"] is stub_on_pipeline_result
 
     default_call = manager.pipeline_calls[1]
     assert default_call["symbol"] == "LTCUSDT"

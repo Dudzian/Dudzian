@@ -8,6 +8,8 @@ from typing import Mapping
 
 from core.update.offline_updater import OFFLINE_PACKAGE_EXTENSION
 from deploy.packaging.offline_package import build_offline_package
+from scripts._desktop_update_cli import read_hmac_key_stdin
+from scripts._offline_update_cli import OfflineUpdateParser, read_package_key_file
 
 
 def _parse_metadata(values: list[str]) -> Mapping[str, object]:
@@ -23,20 +25,20 @@ def _parse_metadata(values: list[str]) -> Mapping[str, object]:
 
 
 def _load_signing_key(args: argparse.Namespace) -> tuple[bytes | None, str | None]:
-    if args.signing_key and args.signing_key_file:
-        raise SystemExit(
-            "Podaj klucz podpisu poprzez --signing-key lub --signing-key-file, nie oba naraz"
-        )
-    if args.signing_key:
-        return args.signing_key.encode("utf-8"), args.signing_key_id
-    if args.signing_key_file:
-        key_path = Path(args.signing_key_file).expanduser()
-        return key_path.read_bytes().strip(), args.signing_key_id
+    if args.signing_key_file is not None:
+        return read_package_key_file(args.signing_key_file), args.signing_key_id
+    if args.signing_key_stdin:
+        key = read_hmac_key_stdin()
+        if not key.strip():
+            raise SystemExit("Klucz HMAC nie może być pusty")
+        return key, args.signing_key_id
+    if args.signing_key_id is not None:
+        raise SystemExit("--signing-key-id wymaga źródła klucza")
     return None, None
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = OfflineUpdateParser(description=__doc__)
     parser.add_argument("payload", type=Path, help="Katalog z plikami aktualizacji")
     parser.add_argument(
         "output",
@@ -49,8 +51,9 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--metadata", nargs="*", default=[], help="Dodatkowe metadane w formacie klucz=wartość"
     )
-    parser.add_argument("--signing-key", help="Klucz HMAC wprost w wierszu poleceń")
-    parser.add_argument("--signing-key-file", help="Plik zawierający klucz HMAC")
+    keys = parser.add_mutually_exclusive_group()
+    keys.add_argument("--signing-key-stdin", action="store_true", help="Klucz HMAC ze stdin")
+    keys.add_argument("--signing-key-file", type=Path, help="Plik zawierający klucz HMAC")
     parser.add_argument("--signing-key-id", help="Identyfikator klucza HMAC")
     return parser.parse_args(argv)
 

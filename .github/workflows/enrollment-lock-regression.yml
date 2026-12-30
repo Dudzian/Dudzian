@@ -22,6 +22,7 @@ permissions:
 
 jobs:
   macos-lock-probe:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Native macOS lock probe
     runs-on: macos-latest
     timeout-minutes: 15
@@ -57,6 +58,7 @@ jobs:
           retention-days: 7
 
   native-enrollment-regressions:
+    if: github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     name: Native ${{ matrix.platform }} enrollment regressions (20 runs)
     strategy:
       fail-fast: false
@@ -235,7 +237,7 @@ jobs:
 
   enrollment-lock-gate:
     name: Enrollment lock required gate
-    if: always()
+    if: always() && github.ref != 'refs/heads/security-3280-final-integration' && github.event.number != 3306 && github.head_ref != 'security-3280-final-integration' && github.ref != 'refs/pull/3306/merge'
     needs:
       - macos-lock-probe
       - native-enrollment-regressions

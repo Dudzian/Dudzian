@@ -13,13 +13,13 @@ import unicodedata
 from urllib.parse import urlparse
 import sys
 import hashlib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable
+from types import EllipsisType, ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, Callable, Never, Protocol, SupportsFloat, SupportsIndex
 
 from bot_core.alerts import AlertSeverity, DefaultAlertRouter, emit_alert
 from bot_core.alerts.base import AlertAuditLog, AlertChannel
@@ -71,7 +71,7 @@ def _raise_optional_dependency_unavailable(
     *,
     dependency_chain: str,
     cause: BaseException | None = None,
-) -> None:
+) -> Never:
     message = (
         f"Niedostępny symbol optional dependency: {symbol}. Wymagany chain: {dependency_chain}."
     )
@@ -99,6 +99,23 @@ def _make_unavailable_class(
     return _Unavailable
 
 
+def _make_unavailable_error(symbol: str) -> type[Exception]:
+    class _UnavailableError(Exception):
+        pass
+
+    _UnavailableError.__name__ = symbol
+    _UnavailableError.__qualname__ = symbol
+    return _UnavailableError
+
+
+class _UnavailableLicenseValidationError(Exception):
+    result = None
+
+
+_UnavailableLicenseValidationError.__name__ = "LicenseValidationError"
+_UnavailableLicenseValidationError.__qualname__ = "LicenseValidationError"
+
+
 def _make_unavailable_callable(
     symbol: str,
     *,
@@ -113,6 +130,10 @@ def _make_unavailable_callable(
         )
 
     return _raiser
+
+
+class _OfflineLicenseServiceFactory(Protocol):
+    def __call__(self, *, verify_key_hex: str) -> _SecurityLicenseService: ...
 
 
 try:  # pragma: no cover - opcjonalny adapter z dodatkowymi zależnościami
@@ -211,27 +232,39 @@ except ModuleNotFoundError as exc:  # pragma: no cover
 
 try:  # pragma: no cover - security stack opcjonalny w odchudzonych buildach
     from bot_core.security.signing import verify_hmac_signature
-    from bot_core.security import SecretManager, SecretStorageError, build_service_token_validator
-    from bot_core.security.fingerprint import DeviceFingerprintGenerator, FingerprintError
+    from bot_core.security import (
+        SecretManager,
+        SecretStorageError as _SecuritySecretStorageError,
+        build_service_token_validator,
+    )
+    from bot_core.security.fingerprint import (
+        DeviceFingerprintGenerator as _SecurityDeviceFingerprintGenerator,
+        FingerprintError as _SecurityFingerprintError,
+    )
     from bot_core.security.fingerprint_lock import (
-        FingerprintLockError,
+        FingerprintLockError as _SecurityFingerprintLockError,
         load_fingerprint_lock,
         verify_local_hardware,
     )
     from bot_core.security.license import (
-        LicenseValidationError,
+        LicenseValidationError as _SecurityLicenseValidationError,
         LicenseValidationResult,
         validate_license_from_config,
     )
     from bot_core.security.messages import make_warning
-    from bot_core.security.license_service import LicenseService, LicenseServiceError
-    from bot_core.security.guards import (
-        LicenseCapabilityError,
-        get_capability_guard,
-        install_capability_guard,
-        reset_capability_guard,
+    from bot_core.security.license_service import (
+        LicenseService as _SecurityLicenseService,
+        LicenseServiceError as _SecurityLicenseServiceError,
     )
-    from bot_core.security.runtime_integrity import RuntimeIntegrityError, verify_bundle_integrity
+    from bot_core.security.guards import (
+        LicenseCapabilityError as _SecurityLicenseCapabilityError,
+        build_capability_guard,
+        get_capability_guard,
+    )
+    from bot_core.security.runtime_integrity import (
+        RuntimeIntegrityError as _SecurityRuntimeIntegrityError,
+        verify_bundle_integrity,
+    )
     from bot_core.security.tokens import ServiceTokenValidator
 except ModuleNotFoundError as exc:  # pragma: no cover - fallback import-time dla optional deps
     if not _is_expected_missing_dependency(
@@ -244,43 +277,49 @@ except ModuleNotFoundError as exc:  # pragma: no cover - fallback import-time dl
     ServiceTokenValidator = Any  # type: ignore[misc,assignment]
     LicenseValidationResult = Any  # type: ignore[misc,assignment]
 
-    class SecretStorageError(Exception):
-        pass
+    SecretStorageError = _make_unavailable_error("SecretStorageError")
+    FingerprintError = _make_unavailable_error("FingerprintError")
+    FingerprintLockError = _make_unavailable_error("FingerprintLockError")
+    LicenseValidationError: (
+        type[_SecurityLicenseValidationError] | type[_UnavailableLicenseValidationError]
+    ) = _UnavailableLicenseValidationError
+    LicenseServiceError = _make_unavailable_error("LicenseServiceError")
 
-    class FingerprintError(Exception):
-        pass
+    class _UnavailableLicenseCapabilityError(Exception):
+        def __init__(self, *args: object, capability: str | None = None) -> None:
+            super().__init__(*args)
+            self.capability = capability
 
-    class FingerprintLockError(Exception):
-        pass
+    _UnavailableLicenseCapabilityError.__name__ = "LicenseCapabilityError"
+    _UnavailableLicenseCapabilityError.__qualname__ = "LicenseCapabilityError"
+    LicenseCapabilityError: (
+        type[_SecurityLicenseCapabilityError] | type[_UnavailableLicenseCapabilityError]
+    ) = _UnavailableLicenseCapabilityError
 
-    class LicenseValidationError(Exception):
-        pass
+    RuntimeIntegrityError = _make_unavailable_error("RuntimeIntegrityError")
 
-    class LicenseServiceError(Exception):
-        pass
-
-    class LicenseCapabilityError(Exception):
-        pass
-
-    class RuntimeIntegrityError(Exception):
-        pass
-
-    DeviceFingerprintGenerator = _make_unavailable_class(  # type: ignore[assignment]
+    DeviceFingerprintGenerator: type[_SecurityDeviceFingerprintGenerator] = _make_unavailable_class(
         "DeviceFingerprintGenerator",
         dependency_chain="bot_core.security",
         cause=_SECURITY_IMPORT_ERROR,
     )
 
-    LicenseService = _make_unavailable_class(  # type: ignore[assignment]
-        "LicenseService",
-        dependency_chain="bot_core.security",
-        cause=_SECURITY_IMPORT_ERROR,
-    )
+    class _UnavailableLicenseService:
+        def __init__(self, *_args: object, **_kwargs: object) -> Never:
+            _raise_optional_dependency_unavailable(
+                "LicenseService",
+                dependency_chain="bot_core.security",
+                cause=_SECURITY_IMPORT_ERROR,
+            )
+
+    _UnavailableLicenseService.__name__ = "LicenseService"
+    _UnavailableLicenseService.__qualname__ = "LicenseService"
+    LicenseService: _OfflineLicenseServiceFactory = _UnavailableLicenseService
 
     def verify_bundle_integrity() -> None:
         return None
 
-    def get_capability_guard() -> Any | None:
+    def get_capability_guard() -> CapabilityGuard | None:
         return None
 
     def make_warning(*args: Any, **kwargs: Any) -> str:
@@ -316,16 +355,22 @@ except ModuleNotFoundError as exc:  # pragma: no cover - fallback import-time dl
         dependency_chain="bot_core.security",
         cause=_SECURITY_IMPORT_ERROR,
     )
-    install_capability_guard = _make_unavailable_callable(  # type: ignore[assignment]
-        "install_capability_guard",
+    build_capability_guard = _make_unavailable_callable(  # type: ignore[assignment]
+        "build_capability_guard",
         dependency_chain="bot_core.security",
         cause=_SECURITY_IMPORT_ERROR,
     )
-    reset_capability_guard = _make_unavailable_callable(  # type: ignore[assignment]
-        "reset_capability_guard",
-        dependency_chain="bot_core.security",
-        cause=_SECURITY_IMPORT_ERROR,
-    )
+else:
+    DeviceFingerprintGenerator = _SecurityDeviceFingerprintGenerator
+    SecretStorageError = _SecuritySecretStorageError
+    FingerprintError = _SecurityFingerprintError
+    FingerprintLockError = _SecurityFingerprintLockError
+    LicenseValidationError = _SecurityLicenseValidationError
+    LicenseCapabilityError = _SecurityLicenseCapabilityError
+    LicenseService = _SecurityLicenseService
+    LicenseServiceError = _SecurityLicenseServiceError
+    RuntimeIntegrityError = _SecurityRuntimeIntegrityError
+
 try:  # pragma: no cover - TCO reporting może zależeć od opcjonalnych modułów security
     from bot_core.runtime.tco_reporting import RuntimeTCOReporter
 except ModuleNotFoundError as exc:  # pragma: no cover
@@ -362,6 +407,7 @@ except Exception:  # pragma: no cover - brak modułu paper execution
     PaperMarketMetadata = None  # type: ignore
 
 if TYPE_CHECKING:  # pragma: no cover - tylko do typów
+    from bot_core.runtime.metrics_alerts import UiTelemetryAlertOptions
     from bot_core.alerts import (
         DefaultAlertRouter,
         EmailChannel,
@@ -452,7 +498,6 @@ from bot_core.runtime.paths import RuntimePaths, resolve_core_config_path
 import bot_core.runtime.observability as _observability
 from bot_core.runtime.observability import (
     RouterAlertSink,
-    build_alert_channels,
     build_ui_alert_audit_metadata,
 )
 from bot_core.observability.metrics import get_global_metrics_registry
@@ -479,16 +524,21 @@ except Exception:  # pragma: no cover
     DecisionOrchestrator = None  # type: ignore
 
 try:  # pragma: no cover - integracja z AIManagerem jest opcjonalna
-    from bot_core.ai.manager import AIManager
+    from bot_core.ai.manager import AIManager as _AIManager
 except Exception:  # pragma: no cover - środowiska bez modułu bot_core.ai.manager
-    AIManager = None  # type: ignore[assignment]
+    AIManager: type[object] | None = None
+else:
+    AIManager = _AIManager
 
 # --- Rejestr komponentów alertowych ---------------------------------------------------
 
 
 def _get_alert_components() -> Mapping[str, Any]:
     """Zwraca komponenty alertowe z modułu observability (proxy z warstwy bootstrap)."""
-    return _observability._get_alert_components()
+    components: object = _observability._get_alert_components()
+    if not isinstance(components, Mapping):
+        raise TypeError("Komponenty alertowe muszą być mapowaniem.")
+    return components
 
 
 def _clear_alert_component_cache() -> None:
@@ -946,7 +996,7 @@ def _load_callable_from_path(target: str) -> Callable[..., Any]:
         if not sep:
             raise ValueError(f"Nie można wyznaczyć modułu dla ścieżki '{target}'.")
     module = importlib.import_module(module_path)
-    current: Any = module
+    current: object = module
     for part in attr_path.split("."):
         if not part:
             raise ValueError(f"Nieprawidłowy fragment ścieżki w '{target}'.")
@@ -1027,8 +1077,9 @@ def _resolve_ai_manager_class() -> type[Any] | None:
     """Zwraca klasę AIManager, ponawiając import przy pierwszym użyciu."""
 
     global AIManager
-    if AIManager is not None:
-        return AIManager
+    manager_cls: object = AIManager
+    if isinstance(manager_cls, type):
+        return manager_cls
     try:
         module = importlib.import_module("bot_core.ai.manager")
     except Exception:  # pragma: no cover - diagnostyka pomocnicza
@@ -1038,9 +1089,9 @@ def _resolve_ai_manager_class() -> type[Any] | None:
         )
         return None
     manager_cls = getattr(module, "AIManager", None)
-    if manager_cls is None:
+    if not isinstance(manager_cls, type):
         return None
-    AIManager = manager_cls  # type: ignore[assignment]
+    AIManager = manager_cls
     return manager_cls
 
 
@@ -1158,7 +1209,12 @@ def _build_ui_alert_audit_metadata(
 ) -> dict[str, object]:
     from bot_core.runtime import observability as _observability
 
-    return _observability.build_ui_alert_audit_metadata(router, requested_backend=requested_backend)
+    metadata: object = _observability.build_ui_alert_audit_metadata(
+        router, requested_backend=requested_backend
+    )
+    if not isinstance(metadata, dict):
+        raise TypeError("Metadane audytu alertów UI muszą być słownikiem.")
+    return metadata
 
 
 def _config_value(source: object, *names: str) -> Any:
@@ -1297,7 +1353,7 @@ try:  # pragma: no cover - mechanizm aktywny jedynie w środowiskach testowych
     import builtins as _builtins
 
     if getattr(_builtins, "_load_initial_tco_costs", None) is None:
-        _builtins._load_initial_tco_costs = _load_initial_tco_costs
+        setattr(_builtins, "_load_initial_tco_costs", _load_initial_tco_costs)
 except Exception:  # pragma: no cover - alternatywne interpretery bez builtins
     pass
 
@@ -1324,7 +1380,9 @@ def _initialize_runtime_tco_reporter(
     basename = getattr(config, "runtime_report_basename", None)
     formats = getattr(config, "runtime_export_formats", None)
     flush_events = getattr(config, "runtime_flush_events", None)
-    flush_normalized = int(flush_events) if flush_events not in (None, "", 0) else None
+    flush_normalized = (
+        int(flush_events) if flush_events is not None and flush_events not in ("", 0) else None
+    )
     clear_after_export = bool(getattr(config, "runtime_clear_after_export", False))
 
     signing_key_env = getattr(config, "runtime_signing_key_env", None)
@@ -2061,12 +2119,12 @@ def _resolve_signature_key(key_id: str, *, document_root: Path | None) -> bytes:
         # znak końca linii, ponieważ podpisy w repozytorium są liczone bez
         # tego znakowania. Zrywamy jedynie standardowe sekwencje nowej linii,
         # zachowując ewentualne inne znaczące białe znaki w środku klucza.
-        normalized = data.rstrip(b"\r\n")
-        if not normalized:
+        key_material = data.rstrip(b"\r\n")
+        if not key_material:
             raise LiveSignatureVerificationError(
                 f"Plik klucza HMAC {candidate} jest pusty."  # pragma: no cover - niepoprawna konfiguracja
             )
-        return normalized
+        return key_material
 
     raise LiveSignatureVerificationError(
         f"Nie znaleziono klucza HMAC dla key_id='{key_id}'. Umieść plik secrets/hmac/{normalized}.key."
@@ -2598,6 +2656,12 @@ class BootstrapContext:
     live_readiness_checklist: Sequence[Mapping[str, Any]] | None = None
     live_signature_verification: Mapping[str, Any] | None = None
     exchange_health_results: Sequence[HealthCheckResult] | None = None
+    _cleanup: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
+
+    def close(self) -> None:
+        """Zatrzymuje zasoby uruchomione podczas budowy tego kontekstu."""
+
+        self._cleanup.close()
 
 
 def bootstrap_environment(
@@ -2611,6 +2675,100 @@ def bootstrap_environment(
     runtime_paths: RuntimePaths | None = None,
 ) -> BootstrapContext:
     """Tworzy kompletny kontekst uruchomieniowy dla wskazanego środowiska."""
+    with ExitStack() as cleanup:
+        context = _bootstrap_environment(
+            environment_name,
+            config_path=config_path,
+            secret_manager=secret_manager,
+            adapter_factories=adapter_factories,
+            risk_profile_name=risk_profile_name,
+            core_config=core_config,
+            runtime_paths=runtime_paths,
+            cleanup=cleanup,
+        )
+        context._cleanup = cleanup.pop_all()
+    return context
+
+
+def _stop_bootstrap_component(component: Any) -> None:
+    stop = getattr(component, "stop", None)
+    if callable(stop):
+        try:
+            stop()
+        except Exception:
+            _LOGGER.exception("Nie udało się zatrzymać komponentu po błędzie bootstrapu")
+
+
+def _start_bootstrap_component(component: Any, cleanup: ExitStack) -> None:
+    try:
+        component.start()
+    except BaseException:
+        _stop_bootstrap_component(component)
+        raise
+    cleanup.callback(_stop_bootstrap_component, component)
+
+
+def _verify_explicit_offline_license(
+    license_result: LicenseValidationResult | None,
+) -> CapabilityGuard | None:
+    offline_path = os.environ.get("BOT_CORE_LICENSE_PATH")
+    offline_key = os.environ.get("BOT_CORE_LICENSE_PUBLIC_KEY")
+    if offline_path is None and offline_key is None:
+        return None
+    if not (offline_path and offline_path.strip() and offline_key and offline_key.strip()):
+        raise RuntimeError(
+            "Licencja offline wymaga niepustych BOT_CORE_LICENSE_PATH i BOT_CORE_LICENSE_PUBLIC_KEY."
+        )
+    if license_result is None:
+        raise RuntimeError("Brak wyniku bazowej walidacji licencji przed weryfikacją offline.")
+
+    try:
+        service = LicenseService(verify_key_hex=offline_key)
+        snapshot = service.load_from_file(offline_path, expected_hwid=license_result.fingerprint)
+        capabilities = snapshot.capabilities
+    except FileNotFoundError as exc:
+        raise RuntimeError("Nie znaleziono pliku licencji offline.") from exc
+    except LicenseServiceError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("Nie udało się zweryfikować licencji offline.") from exc
+
+    if capabilities.trial.enabled and not capabilities.is_trial_active():
+        raise RuntimeError("Licencja offline trial wygasła.")
+
+    from bot_core.security.guards import CapabilityGuard
+
+    try:
+        guard = build_capability_guard(capabilities)
+    except Exception as exc:
+        raise RuntimeError("Nie udało się utworzyć CapabilityGuard licencji offline.") from exc
+    if not isinstance(guard, CapabilityGuard) or guard.capabilities is not capabilities:
+        raise RuntimeError(
+            "CapabilityGuard licencji offline nie egzekwuje zweryfikowanych uprawnień."
+        )
+
+    license_result.capabilities = capabilities
+    license_result.capability_guard = guard
+    enabled_modules = sorted(name for name, enabled in capabilities.modules.items() if enabled)
+    _LOGGER.info(
+        "Załadowano licencję offline (edition=%s, modules=%s)",
+        capabilities.edition,
+        ",".join(enabled_modules) or "brak",
+    )
+    return guard
+
+
+def _bootstrap_environment(
+    environment_name: str,
+    *,
+    config_path: str | Path,
+    secret_manager: SecretManager,
+    adapter_factories: Mapping[str, ExchangeAdapterFactory] | None = None,
+    risk_profile_name: str | None = None,
+    core_config: CoreConfig | None = None,
+    runtime_paths: RuntimePaths | None = None,
+    cleanup: ExitStack,
+) -> BootstrapContext:
     from bot_core.config.validation import assert_core_config_valid
 
     bootstrap_config = prepare_runtime_bootstrap_config(
@@ -2633,7 +2791,6 @@ def bootstrap_environment(
     license_config = getattr(core_config, "license", None)
     if not isinstance(license_config, LicenseValidationConfig):
         license_config = LicenseValidationConfig()
-    reset_capability_guard()
 
     if environment_name not in core_config.environments:
         raise KeyError(f"Środowisko '{environment_name}' nie istnieje w konfiguracji")
@@ -2739,46 +2896,7 @@ def bootstrap_environment(
             context=license_result.to_context(),
         )
 
-    if license_result is not None:
-        offline_license_path = os.environ.get("BOT_CORE_LICENSE_PATH")
-        offline_public_key = os.environ.get("BOT_CORE_LICENSE_PUBLIC_KEY")
-        if offline_license_path and offline_public_key:
-
-            def _mark_offline_license_load_failure(reason: str) -> None:
-                license_result.warnings.append(
-                    make_warning(
-                        "license.offline_load_failed",
-                        "Nie udało się załadować licencji offline – kontynuuję bez capability guard z licencji offline.",
-                        hint=reason,
-                    )
-                )
-
-            try:
-                offline_service = LicenseService(
-                    verify_key_hex=offline_public_key,
-                )
-                snapshot = offline_service.load_from_file(
-                    offline_license_path,
-                    expected_hwid=license_result.fingerprint,
-                )
-            except FileNotFoundError:
-                _LOGGER.warning("Nie znaleziono pliku licencji offline: %s", offline_license_path)
-                _mark_offline_license_load_failure(f"missing_file:{offline_license_path}")
-            except LicenseServiceError as exc:
-                _LOGGER.error("Błąd podczas ładowania licencji offline: %s", exc)
-                _mark_offline_license_load_failure(f"service_error:{exc}")
-            else:
-                guard = install_capability_guard(snapshot.capabilities)
-                license_result.capabilities = snapshot.capabilities
-                license_result.capability_guard = guard
-                enabled_modules = [
-                    name for name, enabled in snapshot.capabilities.modules.items() if enabled
-                ]
-                _LOGGER.info(
-                    "Załadowano licencję offline (edition=%s, modules=%s)",
-                    snapshot.capabilities.edition,
-                    ",".join(sorted(enabled_modules)) or "brak",
-                )
+    capability_guard = _verify_explicit_offline_license(license_result)
 
     risk_profile_config = _resolve_risk_profile(core_config.risk_profiles, selected_profile)
     try:
@@ -2851,7 +2969,9 @@ def bootstrap_environment(
 
     if decision_engine_config and orchestrator_cls is not None:
         try:
-            decision_orchestrator = orchestrator_cls(decision_engine_config)
+            decision_orchestrator = orchestrator_cls(
+                decision_engine_config, capability_guard=capability_guard
+            )
         except Exception:  # pragma: no cover - diagnostyka inicjalizacji
             decision_orchestrator = None
             _LOGGER.exception("Nie udało się zainicjalizować DecisionOrchestratora")
@@ -2905,6 +3025,7 @@ def bootstrap_environment(
                 ai_manager_instance = manager_cls(
                     ai_threshold_bps=ai_threshold_bps,
                     model_dir=model_dir_path,
+                    capability_guard=capability_guard,
                 )
             except Exception:  # pragma: no cover - diagnostyka inicjalizacji
                 ai_manager_instance = None
@@ -3024,6 +3145,9 @@ def bootstrap_environment(
                             )
                             continue
                         registered_symbol = getattr(schedule_obj, "symbol", schedule.symbol)
+                        cancel = getattr(ai_manager_instance, "cancel_pipeline_schedule", None)
+                        if callable(cancel):
+                            cleanup.callback(cancel, registered_symbol)
                         ai_pipeline_schedules.append(str(registered_symbol))
 
     profile = build_risk_profile_from_config(risk_profile_config)
@@ -3065,6 +3189,7 @@ def bootstrap_environment(
         env_enum,
         settings=environment.adapter_settings,
         offline_mode=offline_mode,
+        capability_guard=capability_guard,
     )
     adapter.configure_network(ip_allowlist=environment.ip_allowlist or None)
 
@@ -3167,7 +3292,7 @@ def bootstrap_environment(
                 environment.exchange,
                 env_enum.value,
             )
-        if overall is HealthStatus.DEGRADED:
+        if overall is HealthStatus.DEGRADED and health_results is not None:
             _LOGGER.warning(
                 "Health-check giełdy %s zakończony w stanie DEGRADED: %s",
                 environment.exchange,
@@ -3179,6 +3304,7 @@ def bootstrap_environment(
         environment=environment,
         secret_manager=secret_manager,
         runtime_paths=runtime_paths,
+        capability_guard=capability_guard,
     )
     setter = getattr(adapter, "set_alert_router", None)
     if callable(setter):
@@ -3242,12 +3368,11 @@ def bootstrap_environment(
         except Exception:  # pragma: no cover - eksporter jest opcjonalny
             risk_metrics_exporter = None
             _LOGGER.debug("Nie udało się zainicjalizować eksportera metryk ryzyka", exc_info=True)
-    metrics_guard = get_capability_guard()
     metrics_config = getattr(core_config, "metrics_service", None)
     if metrics_config is not None:
         metrics_service_enabled = bool(getattr(metrics_config, "enabled", True))
-        if metrics_guard and metrics_service_enabled:
-            metrics_guard.require_module(
+        if capability_guard is not None and metrics_service_enabled:
+            capability_guard.require_module(
                 "observability_ui",
                 message=(
                     "Moduł Observability UI jest wymagany do uruchomienia serwisu telemetrii UI."
@@ -3290,7 +3415,7 @@ def bootstrap_environment(
             try:
                 token_file_path = Path(str(token_file_entry)).expanduser()
             except (OSError, TypeError, ValueError):
-                token_file_path = None
+                pass
             else:
                 try:
                     token_file_exists = token_file_path.is_file()
@@ -3323,6 +3448,7 @@ def bootstrap_environment(
             except Exception:  # pragma: no cover - diagnostyka konfiguracji
                 _LOGGER.exception("Nie udało się zbudować walidatora RBAC dla MetricsService")
                 metrics_token_validator = None
+                metrics_service_enabled = False
                 metrics_security_warnings.append(
                     "Nie udało się zainicjalizować walidatora RBAC MetricsService"
                 )
@@ -3562,7 +3688,7 @@ def bootstrap_environment(
             ram_warning_raw = _resolve_metrics_value("ram_usage_warning_megabytes", None)
             ram_critical_raw = _resolve_metrics_value("ram_usage_critical_megabytes", None)
 
-            sink_kwargs: dict[str, object] = {
+            sink_kwargs: UiTelemetryAlertOptions = {
                 "jsonl_path": telemetry_log,
                 "enable_reduce_motion_alerts": reduce_dispatch,
                 "enable_overlay_alerts": overlay_dispatch,
@@ -3612,6 +3738,11 @@ def bootstrap_environment(
 
             def _normalize_optional_float(value: object, *, field_name: str) -> float | None:
                 if value in (None, ""):
+                    return None
+                if not isinstance(
+                    value, (str, bytes, bytearray, memoryview, SupportsFloat, SupportsIndex)
+                ):
+                    _LOGGER.debug("Nieprawidłowy próg %s=%s", field_name, value)
                     return None
                 try:
                     numeric = float(value)
@@ -3714,7 +3845,6 @@ def bootstrap_environment(
                     except Exception:  # pragma: no cover - defensywne
                         summary_payload = None
             if summary_payload:
-                sink_kwargs["risk_profile_summary"] = dict(summary_payload)
                 settings_payload["risk_profile_summary"] = dict(summary_payload)
             if metrics_risk_profiles_file is not None:
                 settings_payload["risk_profiles_file"] = dict(metrics_risk_profiles_file)
@@ -3728,7 +3858,9 @@ def bootstrap_environment(
                 audit_backend["backend"] = "memory"
             settings_payload["audit"] = audit_backend
 
-            metrics_sinks.append(UiTelemetryAlertSink(alert_router, **sink_kwargs))
+            metrics_sinks.append(
+                UiTelemetryAlertSink(alert_router, capability_guard=capability_guard, **sink_kwargs)
+            )
             metrics_ui_alert_path = telemetry_log
             metrics_ui_alert_sink_active = True
             metrics_ui_alerts_settings = settings_payload
@@ -3800,8 +3932,11 @@ def bootstrap_environment(
                     sinks=metrics_sinks or None,
                     alerts_router=alert_router,
                     token_validator=metrics_token_validator,
+                    capability_guard=capability_guard,
                 )
             except TypeError:
+                if metrics_token_validator is not None or capability_guard is not None:
+                    raise
                 # Następnie (cfg, alerts_router, token_validator)
                 try:
                     metrics_server = build_metrics_server_from_config(  # type: ignore[call-arg]
@@ -3831,7 +3966,7 @@ def bootstrap_environment(
                             )
 
             if metrics_server is not None:
-                metrics_server.start()
+                _start_bootstrap_component(metrics_server, cleanup)
                 _LOGGER.info(
                     "Serwer MetricsService uruchomiony na %s",
                     getattr(metrics_server, "address", "unknown"),
@@ -3879,6 +4014,7 @@ def bootstrap_environment(
             except Exception:  # pragma: no cover - diagnostyka konfiguracji
                 _LOGGER.exception("Nie udało się zbudować walidatora RBAC dla RiskService")
                 risk_token_validator = None
+                risk_service_enabled = False
                 risk_security_warnings.append(
                     "Nie udało się zainicjalizować walidatora RBAC RiskService"
                 )
@@ -3903,34 +4039,36 @@ def bootstrap_environment(
     ):
         try:
             try:
-                candidate = build_risk_server_from_config(
+                risk_candidate = build_risk_server_from_config(
                     risk_config,
                     token_validator=risk_token_validator,
                 )
             except TypeError:
-                candidate = build_risk_server_from_config(risk_config)
+                if risk_token_validator is not None:
+                    raise
+                risk_candidate = build_risk_server_from_config(risk_config)
         except Exception:  # pragma: no cover - risk service jest opcjonalny
             _LOGGER.exception("Nie udało się zbudować konfiguracji RiskService")
         else:
-            if candidate is not None:
+            if risk_candidate is not None:
                 try:
-                    candidate.start()
+                    _start_bootstrap_component(risk_candidate, cleanup)
                 except Exception:  # pragma: no cover - brak krytyczny, kontynuujemy bez serwera
                     _LOGGER.exception(
                         "Nie udało się uruchomić RiskService – kontynuuję bez serwera ryzyka"
                     )
                 else:
-                    risk_server = candidate
-                    risk_snapshot_store = getattr(candidate, "store", None)
+                    risk_server = risk_candidate
+                    risk_snapshot_store = getattr(risk_candidate, "store", None)
                     _LOGGER.info(
                         "Serwer RiskService uruchomiony na %s",
-                        getattr(candidate, "address", "unknown"),
+                        getattr(risk_candidate, "address", "unknown"),
                     )
                     if risk_snapshot_builder is not None:
                         try:
                             initial_snapshot = risk_snapshot_builder.build(profile.name)
                             if initial_snapshot is not None:
-                                candidate.publish(initial_snapshot)
+                                risk_candidate.publish(initial_snapshot)
                                 if risk_metrics_exporter is not None:
                                     try:
                                         risk_metrics_exporter(initial_snapshot)
@@ -3963,7 +4101,7 @@ def bootstrap_environment(
                                 )
                             )
                             try:
-                                sinks = [candidate.publish]
+                                sinks = [risk_candidate.publish]
                                 if risk_metrics_exporter is not None:
                                     sinks.append(risk_metrics_exporter)
                                 publisher = RiskSnapshotPublisher(
@@ -3972,7 +4110,7 @@ def bootstrap_environment(
                                     interval_seconds=publish_interval,
                                     sinks=sinks,
                                 )
-                                publisher.start()
+                                _start_bootstrap_component(publisher, cleanup)
                             except Exception:  # pragma: no cover - diagnostyka publikatora
                                 _LOGGER.exception("Nie udało się uruchomić RiskSnapshotPublisher")
                             else:
@@ -4010,12 +4148,13 @@ def bootstrap_environment(
                 "RiskService działa bez TLS – włącz runtime.risk_service.tls.enabled lub dostarcz certyfikaty."
             )
 
+    reported_risk_warnings: list[str] | None
     if risk_security_warnings:
-        risk_security_warnings = list(dict.fromkeys(risk_security_warnings))
+        reported_risk_warnings = list(dict.fromkeys(risk_security_warnings))
     elif risk_security_payload or risk_tls_configured:
-        risk_security_warnings = []
+        reported_risk_warnings = []
     else:
-        risk_security_warnings = None
+        reported_risk_warnings = None
 
     execution_service: CoreExecutionService | None = None
     if env_enum in {Environment.PAPER, Environment.TESTNET}:
@@ -4194,7 +4333,7 @@ def bootstrap_environment(
         risk_manager_settings=risk_manager_settings,
         license_validation=license_result,
         license_capabilities=getattr(license_result, "capabilities", None),
-        capability_guard=getattr(license_result, "capability_guard", None),
+        capability_guard=capability_guard,
         decision_engine_config=decision_engine_config,
         decision_orchestrator=decision_orchestrator,
         decision_tco_report_path=decision_tco_report_path,
@@ -4221,7 +4360,7 @@ def bootstrap_environment(
         risk_snapshot_publisher=risk_snapshot_publisher,
         risk_service_enabled=risk_service_enabled,
         risk_security_metadata=risk_security_payload if risk_security_payload else None,
-        risk_security_warnings=risk_security_warnings,
+        risk_security_warnings=reported_risk_warnings,
         risk_token_validator=risk_token_validator,
         portfolio_decision_log=portfolio_decision_log,
         ai_manager=ai_manager_instance,
@@ -4255,6 +4394,7 @@ _ALPHANUMERIC_SENDER_PATTERN = re.compile(r"^[A-Z0-9 _-]+$", re.IGNORECASE)
 
 
 def _ensure_environment_allowed(guard: "CapabilityGuard", environment: Environment) -> None:
+    aliases: tuple[str, ...]
     if environment is Environment.TESTNET:
         aliases = ("testnet", "demo", "paper")
         message = "Licencja nie obejmuje środowiska demo/testnet."
@@ -4271,8 +4411,9 @@ def _ensure_environment_allowed(guard: "CapabilityGuard", environment: Environme
     raise LicenseCapabilityError(message, capability="environment")
 
 
-def _enforce_exchange_capabilities(exchange_name: str, environment: Environment) -> None:
-    guard = get_capability_guard()
+def _enforce_exchange_capabilities(
+    exchange_name: str, environment: Environment, guard: CapabilityGuard | None
+) -> None:
     if guard is None:
         return
 
@@ -4307,8 +4448,12 @@ def _instantiate_adapter(
     *,
     settings: Mapping[str, Any] | None = None,
     offline_mode: bool = False,
+    capability_guard: CapabilityGuard | None | EllipsisType = ...,
 ) -> ExchangeAdapter:
-    _enforce_exchange_capabilities(exchange_name, environment)
+    guard = (
+        get_capability_guard() if isinstance(capability_guard, EllipsisType) else capability_guard
+    )
+    _enforce_exchange_capabilities(exchange_name, environment, guard)
 
     try:
         factory = factories[exchange_name]
@@ -4420,15 +4565,18 @@ def build_alert_channels(
     environment: EnvironmentConfig,
     secret_manager: SecretManager,
     runtime_paths: RuntimePaths | None = None,
+    capability_guard: CapabilityGuard | None | EllipsisType = ...,
 ) -> tuple[Mapping[str, AlertChannel], DefaultAlertRouter, AlertAuditLog]:
     from bot_core.runtime import observability as _observability
 
-    return _observability.build_alert_channels(
+    channels, router, audit_log = _observability.build_alert_channels(
         core_config=core_config,
         environment=environment,
         secret_manager=secret_manager,
         runtime_paths=runtime_paths,
+        capability_guard=capability_guard,
     )
+    return channels, router, audit_log
 
 
 def _build_decision_journal(

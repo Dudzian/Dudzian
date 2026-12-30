@@ -13,7 +13,7 @@ artefaktów).
 * Zbudowana aplikacja Qt (`cmake --build ui/build --config Release`).
 * Zainstalowany PyInstaller w aktywnym środowisku (do zbudowania updatera).
 * Dostęp do katalogów `config/`, `docs/`, `data/` oraz logów OEM (opcjonalnie).
-* Klucz HMAC do podpisu updatera (opcjonalnie, przekazywany do `--signing-key`).
+* Klucz HMAC do podpisu updatera (opcjonalnie, przekazywany przez `--signing-key-stdin`).
 
 ## Budowanie pakietu offline
 
@@ -33,9 +33,9 @@ artefaktów).
    python scripts/deploy/offline_packager.py \
      --ui-build ui/build \
      --platform linux \
-     --signing-key "$UPDATER_HMAC" \
+     --signing-key-stdin \
      --extra docs/licensing/activation_checklist.md \
-     --extra var/licenses/expected_fingerprint.json
+     --extra var/licenses/expected_fingerprint.json < /chroniony/updater_hmac.key
    ```
 
    Kluczowe parametry:
@@ -45,7 +45,8 @@ artefaktów).
    * `--datasets` – lista katalogów z danymi do spakowania (domyślnie `data/trading_stub/datasets`).
    * `--docs` – dodatkowa dokumentacja operatorska (domyślnie `docs/deployment/*`).
  * `--extra` – dowolne dodatkowe pliki (np. manifest licencyjny, notatki L2).
-  * `--signing-key` – HMAC (hex/tekst), którym podpisywany jest updater.
+  * `--signing-key-stdin` – materiał HMAC z przekierowanego wejścia. Zachowaj
+    plik wejściowy poza katalogami dołączanymi do pakietu.
 
 3. W katalogu `var/dist/offline/` powstanie struktura:
 
@@ -101,3 +102,15 @@ artefaktów).
 * `docs/deployment/offline_packaging.md` oraz `docs/licensing/*` należy aktualizować
   razem z pakietem, aby operatorzy mieli dostęp do bieżących procedur aktywacji i
   odzyskiwania licencji.
+
+## Budowanie dystrybucji `.dudzianpkg`
+
+```bash
+python -m scripts.build_offline_distribution --payload payload --output update.dudzianpkg \
+  --package-id models --version 1.0.0 --signing-key-stdin \
+  --signing-key-id release < /chroniony/offline_hmac.key
+```
+
+Plik poza katalogiem `payload` zawiera jeden wiersz z materiałem klucza,
+dekodowanym według dotychczasowych reguł Base64, HEX lub UTF-8. Identyfikator
+klucza jest osobnym parametrem. Budowanie bez klucza tworzy niepodpisany pakiet.

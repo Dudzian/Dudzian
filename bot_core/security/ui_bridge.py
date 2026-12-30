@@ -12,7 +12,7 @@ import argparse
 import json
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -34,10 +34,8 @@ from bot_core.security.logs import (
 from bot_core.security.path_utils import resolve_tilde_path
 from bot_core.security.license import validate_license
 from bot_core.security.license_service import (
-    LicenseBundleError,
     LicenseService,
     LicenseServiceError,
-    LicenseSignatureError,
     LicenseSnapshot,
 )
 from bot_core.security.profiles import (
@@ -60,7 +58,8 @@ def _resolve_license_path(path: str | None) -> Path:
 
 def _resolve_profiles_path(path: str | None) -> Path:
     if path:
-        return resolve_tilde_path(path)
+        resolved: Path = resolve_tilde_path(path)
+        return resolved
     return Path("config/user_profiles.json")
 
 
@@ -174,9 +173,9 @@ def _build_license_policy(capabilities: Any) -> dict[str, Any]:
     if isinstance(capabilities, LicenseSnapshot):  # pragma: no cover - kompatybilność
         capabilities = capabilities.capabilities
     today = datetime.now(timezone.utc).date()
-    maintenance_until = getattr(capabilities, "maintenance_until", None)
+    maintenance_until: date | None = getattr(capabilities, "maintenance_until", None)
     trial_info = getattr(capabilities, "trial", None)
-    trial_until = None
+    trial_until: date | None = None
     trial_active = False
     if trial_info is not None:
         trial_until = getattr(trial_info, "expires_at", None)
@@ -282,35 +281,35 @@ def _read_license_summary(
     revocation_signature_required: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
-    warnings: list[str] = []
 
     try:
-        service = LicenseService()
-        snapshot = service.load_from_file(path)
+        document: object = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         summary = _empty_license_summary(path)
         summary["status"] = "inactive"
         summary["errors"].append(f"Brak pliku licencji: {path}")
         return summary
-    except LicenseSignatureError as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         summary = _empty_license_summary(path)
         summary["status"] = "invalid"
         summary["errors"].append(str(exc))
         return summary
-    except LicenseBundleError as exc:
-        summary = _empty_license_summary(path)
-        summary["status"] = "invalid"
-        summary["errors"].append(str(exc))
-        if warnings:
-            summary["warnings"].extend(warnings)
-        return summary
-    except LicenseServiceError as exc:
-        warnings.append(str(exc))
-    else:
-        summary = _build_capability_summary(snapshot)
-        if warnings:
-            summary["warnings"].extend(warnings)
-        return summary
+
+    legacy = (
+        isinstance(document, Mapping)
+        and not ({"payload_b64", "signature_b64"} & document.keys())
+        and isinstance(document.get("payload"), Mapping)
+        and isinstance(document.get("signature"), Mapping)
+    )
+    if not legacy:
+        try:
+            snapshot = LicenseService().load_from_file(path, persist=False)
+        except (OSError, LicenseServiceError) as exc:
+            summary = _empty_license_summary(path)
+            summary["status"] = "invalid"
+            summary["errors"].append(str(exc))
+            return summary
+        return _build_capability_summary(snapshot)
 
     license_keys: Mapping[str, bytes] | None = None
     fingerprint_keys: Mapping[str, bytes] | None = None
@@ -319,7 +318,7 @@ def _read_license_summary(
     if license_keys_path:
         try:
             license_keys = _load_keys_from_file(license_keys_path)
-        except FileNotFoundError:
+        except OSError:
             errors.append(f"Brak pliku kluczy licencji: {license_keys_path}")
         except ValueError as exc:
             errors.append(f"Nie udało się wczytać kluczy licencji ({license_keys_path}): {exc}")
@@ -327,7 +326,7 @@ def _read_license_summary(
     if fingerprint_keys_path:
         try:
             fingerprint_keys = _load_keys_from_file(fingerprint_keys_path)
-        except FileNotFoundError:
+        except OSError:
             errors.append(f"Brak pliku kluczy fingerprintu: {fingerprint_keys_path}")
         except ValueError as exc:
             errors.append(
@@ -337,7 +336,7 @@ def _read_license_summary(
     if revocation_keys_path:
         try:
             revocation_keys = _load_keys_from_file(revocation_keys_path)
-        except FileNotFoundError:
+        except OSError:
             errors.append(f"Brak pliku kluczy listy odwołań: {revocation_keys_path}")
         except ValueError as exc:
             errors.append(
@@ -346,15 +345,31 @@ def _read_license_summary(
     elif revocation_signature_required:
         errors.append("Wymagano podpisanej listy odwołań, ale nie dostarczono pliku kluczy HMAC.")
 
-    result = validate_license(
-        license_path=path,
-        license_keys=license_keys,
-        fingerprint_path=fingerprint_path,
-        fingerprint_keys=fingerprint_keys,
-        revocation_list_path=revocation_path,
-        revocation_keys=revocation_keys,
-        revocation_signature_required=revocation_signature_required,
-    )
+    try:
+        result = validate_license(
+            license_path=path,
+            license_keys=license_keys,
+            fingerprint_path=fingerprint_path,
+            fingerprint_keys=fingerprint_keys,
+            revocation_list_path=revocation_path,
+            revocation_keys=revocation_keys,
+            revocation_signature_required=revocation_signature_required,
+        )
+    except (OSError, ValueError) as exc:
+        summary = _empty_license_summary(path)
+        summary["status"] = "invalid"
+        summary["errors"].extend([*errors, str(exc)])
+        return summary
+
+    if not result.license_signature_key:
+        summary = _empty_license_summary(path)
+        summary["status"] = "invalid"
+        summary["errors"].extend([*errors, *(issue.message for issue in result.errors)])
+        summary["errors"].append("Brak zweryfikowanego podpisu HMAC dokumentu legacy.")
+        summary["warnings"].extend(issue.message for issue in result.warnings)
+        summary["error_details"] = [issue.to_dict() for issue in result.errors]
+        summary["warning_details"] = [issue.to_dict() for issue in result.warnings]
+        return summary
     status_map = {"ok": "active", "missing": "inactive"}
     status = status_map.get(result.status, "invalid" if result.errors else "unknown")
     warning_details = [issue.to_dict() for issue in result.warnings]
@@ -406,10 +421,9 @@ def _read_license_summary(
         summary["fingerprint_key_id"] = result.fingerprint_signature_key
     if result.revocation_signature_key:
         summary["revocation_key_id"] = result.revocation_signature_key
-    if warnings:
-        summary.setdefault("warnings", []).extend(warnings)
     if errors:
-        summary.setdefault("errors", []).extend(errors)
+        summary["status"] = "invalid"
+        summary["errors"].extend(errors)
     return summary
 
 
@@ -549,7 +563,7 @@ def verify_tpm_evidence(
             "expected_fingerprint": fingerprint_hint,
         }
 
-    payload = result.to_dict()
+    payload: dict[str, Any] = result.to_dict()
     payload["expected_fingerprint"] = fingerprint_hint
     payload["evidence_path"] = str(Path(evidence_path).expanduser())
     return payload
@@ -572,7 +586,7 @@ def export_audit_bundle(
         key_id=key_id,
         metadata=metadata or {},
     )
-    payload = result.to_dict()
+    payload: dict[str, Any] = result.to_dict()
     payload["status"] = "ok"
     return payload
 
@@ -595,7 +609,8 @@ def generate_fingerprint(
     )
     service = HardwareFingerprintService(provider)
     record = service.build(dongle_serial=dongle_hint)
-    return record.as_dict()
+    fingerprint: dict[str, Any] = record.as_dict()
+    return fingerprint
 
 
 def assign_profile(
@@ -879,20 +894,20 @@ def main(argv: list[str] | None = None) -> int:
                 print("Metadane muszą być obiektem JSON.", file=sys.stderr)
                 return 1
             metadata = parsed
-        result = export_security_bundle(
+        bundle = export_security_bundle(
             audit_path=args.audit_path,
             alerts_path=args.alerts_path,
             destination_dir=args.output_dir,
             include_logs=args.include_logs,
             metadata=metadata,
         )
-        print(json.dumps(result.to_dict(), ensure_ascii=False))
+        print(json.dumps(bundle.to_dict(), ensure_ascii=False))
         return 0
     if args.command == "export-audit":
-        metadata: Mapping[str, Any] | None = None
+        audit_metadata: Mapping[str, Any] | None = None
         if args.metadata:
             try:
-                metadata = json.loads(args.metadata)
+                audit_metadata = json.loads(args.metadata)
             except json.JSONDecodeError as exc:
                 print(f"Niepoprawne metadane JSON: {exc}", file=sys.stderr)
                 return 2
@@ -903,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 key_source=args.key_source,
                 key_id=args.key_id,
-                metadata=metadata,
+                metadata=audit_metadata,
             )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)

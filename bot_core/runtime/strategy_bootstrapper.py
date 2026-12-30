@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from bot_core.config.models import CoreConfig, StrategyScheduleConfig
-from bot_core.security.guards import get_capability_guard
+from bot_core.security.guards import (
+    CapabilityGuardInput,
+    USE_GLOBAL_CAPABILITY_GUARD,
+    get_capability_guard,
+)
+from types import EllipsisType
 from bot_core.strategies.base import StrategyEngine
 from bot_core.strategies.catalog import (
     DEFAULT_STRATEGY_CATALOG,
@@ -32,9 +37,14 @@ class StrategyBootstrapper:
     def __init__(self, *, catalog: StrategyCatalog | None = None) -> None:
         self._catalog = catalog or DEFAULT_STRATEGY_CATALOG
 
-    def bootstrap(self, core_config: CoreConfig) -> StrategyBootstrapResult:
+    def bootstrap(
+        self,
+        core_config: CoreConfig,
+        *,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
+    ) -> StrategyBootstrapResult:
         definitions = self.collect_definitions(core_config)
-        strategies = self.instantiate(definitions)
+        strategies = self.instantiate(definitions, capability_guard=capability_guard)
         return StrategyBootstrapResult(definitions=definitions, strategies=strategies)
 
     def collect_definitions(self, core_config: CoreConfig) -> dict[str, StrategyDefinition]:
@@ -60,10 +70,10 @@ class StrategyBootstrapper:
                 )
             return (
                 spec.license_tier,
-                spec.risk_classes,
-                spec.required_data,
-                spec.risk_hooks,
-                spec.default_tags,
+                tuple(spec.risk_classes),
+                tuple(spec.required_data),
+                tuple(spec.risk_hooks),
+                tuple(spec.default_tags),
                 spec.capability,
             )
 
@@ -235,10 +245,17 @@ class StrategyBootstrapper:
         return definitions
 
     def instantiate(
-        self, definitions: Mapping[str, StrategyDefinition]
+        self,
+        definitions: Mapping[str, StrategyDefinition],
+        *,
+        capability_guard: CapabilityGuardInput = USE_GLOBAL_CAPABILITY_GUARD,
     ) -> dict[str, StrategyEngine]:
         registry: dict[str, StrategyEngine] = {}
-        guard = get_capability_guard()
+        guard = (
+            get_capability_guard()
+            if isinstance(capability_guard, EllipsisType)
+            else capability_guard
+        )
         for name, definition in definitions.items():
             try:
                 spec = self._catalog.get(definition.engine)
@@ -247,7 +264,7 @@ class StrategyBootstrapper:
                         spec.capability,
                         message=(f"Strategia '{name}' wymaga aktywnej licencji {spec.capability}."),
                     )
-                registry[name] = self._catalog.create(definition)
+                registry[name] = self._catalog.create(definition, capability_guard=guard)
             except Exception:
                 _LOGGER.exception(
                     "Nie udało się zainicjalizować strategii '%s' (engine=%s)",
