@@ -2973,6 +2973,7 @@ jobs:
 
   winvault-cha:
     if: >-
+      false &&
       github.repository == 'Dudzian/Dudzian' && github.repository_id == '1062027034' &&
       github.run_attempt == '1' && vars.SECURITY_3280_R17_PROFILE == 'native-only-v4' &&
       vars.SECURITY_3280_R17_HEAD != '' && vars.SECURITY_3280_R17_TREE != '' &&

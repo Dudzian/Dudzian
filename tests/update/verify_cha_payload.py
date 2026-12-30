@@ -10,6 +10,7 @@ import sys
 WINVAULT = {
     "tests/update/winvault_gate.py",
     "tests/update/winvault_probe.py",
+    "tests/update/winvault_qualification.py",
     "tests/update/winvault.lock",
     "bot_core/security/license_keyring.py",
     "bot_core/security/license_macos.py",

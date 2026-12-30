@@ -30,7 +30,11 @@ def test_independent_machine_and_closed_steps(job):
     spec = workflow("ci" if job == "winvault-cha" else "security-3280")[job]
     assert "github.event_name == 'pull_request'" in spec["if"]
     assert "github.event_name == 'push'" not in spec["if"]
-    assert "vars.SECURITY_3280_R17_PROFILE == 'native-only-v4'" in spec["if"]
+    if job == "winvault-cha":
+        assert spec["if"].startswith("false &&")
+        assert "vars.SECURITY_3280_R17_PROFILE == 'native-only-v4'" in spec["if"]
+    else:
+        assert "vars.SECURITY_3280_R23P2_PROFILE == 'winvault-only-v2'" in spec["if"]
     assert spec["runs-on"] == "windows-2025" and spec["permissions"] == {"contents": "read"}
     assert not set(spec) & {"needs", "services", "container", "environment", "continue-on-error"}
     boundary, checkout, revision, native, terminal = spec["steps"]
@@ -151,9 +155,15 @@ def test_revision_pins():
         assert "R13=20eca377c4ae72dc6f5ee43c553ae6a62f9bd725" in step["run"]
         assert "R14=229051af6f6208f5d68324fb6220c2a75775359c" in step["run"]
         assert "R15=bf95249bdd73c138cac3b66ffea596ea6c567861" in step["run"]
-        assert 'test "$(git show -s --format=%P HEAD)" = "$R15"' in step["run"]
-        assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R17_HEAD }}"
-        assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R17_TREE }}"
+        if "R17=62c73616e9646640e40c3117402a6fa1d50fd9bd" in step["run"]:
+            assert 'test "$(git show -s --format=%P "$R17")" = "$R15"' in step["run"]
+            assert 'test "$(git show -s --format=%P HEAD)" = "$R17"' in step["run"]
+            assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R23P2_HEAD }}"
+            assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R23P2_TREE }}"
+        else:
+            assert 'test "$(git show -s --format=%P HEAD)" = "$R15"' in step["run"]
+            assert step["env"]["PIN_HEAD"] == "${{ vars.SECURITY_3280_R17_HEAD }}"
+            assert step["env"]["PIN_TREE"] == "${{ vars.SECURITY_3280_R17_TREE }}"
 
 
 def test_revision_status_requires_success_and_empty_output(tmp_path):
@@ -217,7 +227,9 @@ def test_actual_first_and_last_steps(job, tmp_path):
         TARGET_REPO="Dudzian/Dudzian",
         TARGET_REPO_ID="1062027034",
         ACTION="synchronize",
-        BEFORE="bf95249bdd73c138cac3b66ffea596ea6c567861",
+        BEFORE="62c73616e9646640e40c3117402a6fa1d50fd9bd"
+        if job == "winvault"
+        else "bf95249bdd73c138cac3b66ffea596ea6c567861",
         AFTER=SHA,
         GITHUB_SHA="c" * 40,
         EVENT_SHA="c" * 40,
@@ -233,7 +245,8 @@ def test_actual_first_and_last_steps(job, tmp_path):
         PIN_HEAD=SHA,
         PIN_TREE=SHA,
         PIN_INTEGRATION=SHA,
-        PROFILE="native-only-v4",
+        PROFILE="winvault-only-v2" if job == "winvault" else "native-only-v4",
+        PR_STATE="open",
     )
     first, *_, last = steps(job)
 
@@ -306,7 +319,9 @@ def test_actual_first_and_last_steps(job, tmp_path):
         FORCED="false",
         DELETED="false",
         GITHUB_REF="refs/heads/security-3280-final-integration",
-        BEFORE="bf95249bdd73c138cac3b66ffea596ea6c567861",
+        BEFORE="62c73616e9646640e40c3117402a6fa1d50fd9bd"
+        if job == "winvault"
+        else "bf95249bdd73c138cac3b66ffea596ea6c567861",
         GITHUB_SHA=SHA,
         PR_HEAD="",
     )
@@ -539,7 +554,7 @@ def test_win_vault_exact_inventory(tmp_path):
         path.touch()
         oid = hashlib.sha1(b"blob 0\0").hexdigest()
         records.append(f"100644 blob {oid}\t{name}\0".encode())
-    assert len(records) == 6
+    assert len(records) == 7
     tree = b"".join(records)
     inventory.write_bytes(tree)
     digest = hashlib.sha256(tree).hexdigest()
